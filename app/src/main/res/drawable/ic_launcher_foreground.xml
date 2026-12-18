@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- soft outer halo -->
+    <path
+        android:fillColor="#1AC8FF4D"
+        android:pathData="M54,13L91,29V56C91,77 75,92 54,99C33,92 17,77 17,56V29L54,13Z" />
+    <!-- shield -->
+    <path
+        android:fillColor="#FFC8FF4D"
+        android:pathData="M54,20L85,33.5V56.5C85,74.5 71.5,87.5 54,94C36.5,87.5 23,74.5 23,56.5V33.5L54,20Z" />
+    <path
+        android:fillColor="#FF2DE2C4"
+        android:pathData="M54,20L85,33.5V56.5C85,67 80.5,75.5 74,81.8C77.7,75.1 79.5,67.2 79.5,58V38.2L54,26.7V20Z" />
+    <!-- K -->
+    <path
+        android:fillColor="#FF0A1020"
+        android:pathData="M41,36H48V51.5L62.5,36H71.5L55,54L72.5,73H63L48,56.5V73H41V36Z" />
+</vector>

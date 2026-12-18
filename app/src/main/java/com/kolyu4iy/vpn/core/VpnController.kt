@@ -1,0 +1,1108 @@
+package com.kolyu4iy.vpn.core
+
+import android.app.ForegroundServiceStartNotAllowedException
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import com.kolyu4iy.vpn.core.awg.AwgParams
+import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.awg.WarpConfig
+import com.kolyu4iy.vpn.core.probe.EndpointScanner
+import com.kolyu4iy.vpn.core.probe.HandshakeProbe
+import com.kolyu4iy.vpn.core.probe.WarpEndpoints
+import com.kolyu4iy.vpn.core.warp.StarterAccounts
+import com.kolyu4iy.vpn.core.warp.WarpAccount
+import com.kolyu4iy.vpn.core.warp.WarpApi
+import com.kolyu4iy.vpn.core.warp.WarpApiException
+import com.kolyu4iy.vpn.core.warp.WarpPlusResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.amnezia.awg.backend.BackendException
+import org.amnezia.awg.backend.GoBackend
+import org.amnezia.awg.backend.Tunnel
+import org.amnezia.awg.config.Config
+import org.amnezia.awg.crypto.Key
+import java.io.BufferedReader
+import java.io.StringReader
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
+
+sealed interface VpnStatus {
+    data object Disconnected : VpnStatus
+    data object Disconnecting : VpnStatus
+    data class Preparing(
+        val stage: String,
+        val profileId: String? = null,
+        val profileName: String? = null,
+    ) : VpnStatus
+    data class Connected(
+        val profileId: String,
+        val profileName: String,
+        val endpoint: String,
+        val pingMs: Long?,
+        val maskSummary: String,
+        val since: Long,
+        val isWarp: Boolean,
+        /**
+         * True for WARP only when real traffic was seen leaving through Cloudflare WARP, i.e. the
+         * trace request bound to the VPN network came back with warp=on. A handshake that worked
+         * without traffic leaves this false. Non-WARP profiles are verified by their handshake.
+         */
+        val verified: Boolean = false,
+        val exit: ExitInfo? = null,
+    ) : VpnStatus
+    data class Failed(val message: String) : VpnStatus
+}
+
+data class Traffic(val rxBytes: Long = 0, val txBytes: Long = 0)
+
+/**
+ * Owns the single AmneziaWG tunnel: registers WARP, finds reachable edges, checks that traffic
+ * really flows through WARP before declaring the connection protected, fails over to other
+ * edges / MTU sizes / masks when it does not, and publishes live status and statistics.
+ *
+ * The verification and failover model follows ByeByeRKN (Apache-2.0), see THIRD_PARTY_NOTICES.md.
+ */
+class VpnController(
+    context: Context,
+    private val prefs: AppPreferences,
+    private val store: ProfileStore,
+) {
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val connectivity = appContext.getSystemService(ConnectivityManager::class.java)
+    private val backend: GoBackend by lazy { GoBackend(appContext) }
+    private val tunnelMutex = Mutex()
+    private val warpApi = WarpApi()
+    // No connection reuse: after a tunnel swap an old connection may point at another data centre.
+    private val traceClient = OkHttpClient.Builder()
+        .connectTimeout(TRACE_CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
+        .callTimeout(TRACE_TIMEOUT_S, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+        .build()
+
+    private val _status = MutableStateFlow<VpnStatus>(VpnStatus.Disconnected)
+    val status: StateFlow<VpnStatus> = _status.asStateFlow()
+
+    private val _traffic = MutableStateFlow(Traffic())
+    val traffic: StateFlow<Traffic> = _traffic.asStateFlow()
+
+    private val _awgVersion = MutableStateFlow("3.1")
+    val awgVersion: StateFlow<String> = _awgVersion.asStateFlow()
+
+    private val _warpPlus = MutableStateFlow(prefs.warpAccountType != "free")
+    val warpPlus: StateFlow<Boolean> = _warpPlus.asStateFlow()
+
+    private val _routePool = MutableStateFlow(freshPool(prefs.routePool))
+    /** Active route first, then backup routes kept for automatic failover. */
+    val routePool: StateFlow<List<RememberedRoute>> = _routePool.asStateFlow()
+
+    private var connectJob: Job? = null
+    private var monitorJob: Job? = null
+
+    /** Consecutive searches in which Android refused to bring the interface up; two in a row abort. */
+    private var establishFailures = 0
+
+    /** Last WARP settings, reused when a stalled session has to fail over to another edge. */
+    @Volatile
+    private var lastWarpMaskMode: MaskMode = MaskMode.AUTO
+
+    @Volatile
+    private var lastWarpSni: String? = null
+
+    /** True while we tear the tunnel down ourselves, so onStateChange(DOWN) is not treated as revocation. */
+    @Volatile
+    private var selfStopping = false
+
+    private val tunnel = object : Tunnel {
+        override fun getName(): String = TUNNEL_NAME
+
+        override fun onStateChange(newState: Tunnel.State) {
+            if (newState == Tunnel.State.DOWN && !selfStopping) onTunnelLost()
+        }
+    }
+
+    init {
+        GoBackend.setForegroundNotification(object : GoBackend.ForegroundNotification {
+            override fun id(): Int = NotificationHelper.NOTIFICATION_ID
+            override fun build(context: Context) = NotificationHelper.buildOngoing(context, "Подключение…")
+        })
+        scope.launch {
+            _awgVersion.value = runCatching { backend.version }.getOrDefault("3.1")
+        }
+    }
+
+    // ---------------------------------------------------------------- public API
+
+    /**
+     * Connects using an existing saved profile. Permission must already be granted.
+     * Saved WARP profiles go through the same verified search as a fresh WARP connection, so a
+     * route that stopped carrying traffic is replaced instead of silently reported as connected.
+     */
+    fun connect(profile: Profile) {
+        connectJob?.cancel()
+        establishFailures = 0
+        if (profile.kind == ProfileKind.WARP) {
+            connectJob = scope.launch {
+                _status.value = VpnStatus.Disconnecting
+                bringDownInternal()
+                _status.value = VpnStatus.Preparing(
+                    "Проверяем сервер ${profile.endpoint}…",
+                    profile.id, profile.name,
+                )
+                try {
+                    generateWarpAndConnectInternal(MaskMode.AUTO, sni = null)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    Log.w(TAG, "WARP connect failed", e)
+                    bringDownInternal()
+                    fail(friendlyError(e))
+                }
+            }
+            return
+        }
+        connectJob = scope.launch {
+            _status.value = VpnStatus.Disconnecting
+            bringDownInternal()
+            _status.value = VpnStatus.Preparing("Подключаемся к ${profile.endpoint}…", profile.id, profile.name)
+            try {
+                connectWithProfile(profile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Connect failed", e)
+                bringDownInternal()
+                fail(friendlyError(e))
+            }
+        }
+    }
+
+    /** Registers/reuses a WARP account, finds an edge that actually carries traffic and connects immediately. */
+    fun generateWarpAndConnect(maskMode: MaskMode, sni: String?) {
+        connectJob?.cancel()
+        establishFailures = 0
+        connectJob = scope.launch {
+            _status.value = VpnStatus.Disconnecting
+            bringDownInternal()
+            _status.value = VpnStatus.Preparing("Готовим WARP-аккаунт…")
+            try {
+                generateWarpAndConnectInternal(maskMode, sni)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "WARP generation failed", e)
+                bringDownInternal()
+                fail(friendlyError(e))
+            }
+        }
+    }
+
+    /** Connects a profile generated for a user's own server. Same path as any saved profile. */
+    fun connectCustom(profile: Profile) = connect(profile)
+
+    fun disconnect() {
+        connectJob?.cancel()
+        connectJob = scope.launch {
+            _status.value = VpnStatus.Disconnecting
+            delay(60)
+            bringDownInternal()
+            _status.value = VpnStatus.Disconnected
+        }
+    }
+
+    /** Cancels an in-flight generation/connection and returns to the idle state. */
+    fun cancelPending() {
+        disconnect()
+    }
+
+    /** Hides the error card on the main screen. */
+    fun dismissError() {
+        if (_status.value is VpnStatus.Failed) _status.value = VpnStatus.Disconnected
+    }
+
+    fun resetWarpAccount() {
+        prefs.clearWarpAccount()
+        _warpPlus.value = false
+        _routePool.value = emptyList()
+    }
+
+    /** Removes all remembered/backup WARP routes without touching the account or settings. */
+    fun clearRoutePool() {
+        updatePool(emptyList())
+    }
+
+    /** Prunes expired routes and enforces the configured pool size. */
+    fun trimRoutePool() {
+        val limit = prefs.settings.poolSize
+        val pool = prefs.routePool
+        val fresh = freshPool(pool)
+        val trimmed = fresh.take(limit)
+        if (trimmed.size != pool.size) updatePool(trimmed)
+    }
+
+    fun applyWarpPlusKey(key: String, onResult: (Result<String>) -> Unit) {
+        val license = key.trim()
+        if (!WarpApi.isLicense(license)) {
+            onResult(Result.failure(IllegalArgumentException("Формат ключа: XXXXXXXX-XXXXXXXX-XXXXXXXX")))
+            return
+        }
+        scope.launch {
+            val account = prefs.warpAccount
+            if (account == null) {
+                prefs.warpPlusKey = license
+                onResult(Result.success("Ключ сохранён и применится при первой регистрации WARP"))
+                return@launch
+            }
+            val result = runCatching { warpApi.applyLicense(account, license) }
+            result.onSuccess { info ->
+                prefs.warpAccountType = info.accountType.ifBlank { if (info.warpPlus) "plus" else "free" }
+                _warpPlus.value = info.warpPlus || info.accountType != "free"
+                onResult(Result.success(describeLicense(info)))
+            }.onFailure { error ->
+                onResult(Result.failure(IllegalStateException(friendlyWarpError(error))))
+            }
+        }
+    }
+
+    fun forgetWarpPlusKey() {
+        prefs.warpPlusKey = null
+    }
+
+    val warpPlusKey: String? get() = prefs.warpPlusKey
+    val warpAccountType: String get() = prefs.warpAccountType
+
+    // ---------------------------------------------------------------- WARP search + failover
+
+    private data class WarpRoute(
+        val endpoint: String,
+        val params: AwgParams,
+        val rttMs: Long,
+        val mtu: Int = WarpConfig.DEFAULT_MTU,
+    )
+
+    private sealed interface BringUp {
+        data class Connected(val exit: ExitInfo?) : BringUp
+        data object HandshakeOnly : BringUp
+        data class Failed(val message: String) : BringUp
+    }
+
+    private enum class RouteAttempt { CONNECTED, RU_SKIPPED, FAILED }
+
+    /**
+     * One climb up the ladder: saved route pool first (active route, then backups), then the
+     * chosen mask(s) over fresh WARP edges. A route only counts as connected after
+     * [attemptBringUp] has seen real traffic leave through WARP. Working routes with a Russian
+     * exit are kept as a last-resort fallback while another exit is searched for. Handshake-only
+     * routes get one MTU ladder; if nothing passes the traffic check, a verified Russian-exit
+     * route is restored, and otherwise the first route that at least completed the handshake
+     * is shown honestly as unverified.
+     */
+    private suspend fun generateWarpAndConnectInternal(
+        maskMode: MaskMode,
+        sni: String?,
+        excludeEndpoint: String? = null,
+    ) {
+        val job = coroutineContext[Job]
+        fun stage(text: String, profile: Profile? = null) {
+            if (job?.isActive == true) _status.value = VpnStatus.Preparing(text, profile?.id, profile?.name)
+        }
+        lastWarpMaskMode = maskMode
+        lastWarpSni = sni
+
+        val settings = prefs.settings
+        val account = ensureWarpAccount { stage(it) }
+        val probe = HandshakeProbe(
+            privateKey = Key.fromBase64(account.privateKey).bytes,
+            peerPublic = Key.fromBase64(account.peerPublicKey).bytes,
+        )
+        val scanner = EndpointScanner(probe)
+
+        val deadline = SystemClock.elapsedRealtime() + WARP_SEARCH_BUDGET_MS
+        fun timeLeft() = SystemClock.elapsedRealtime() < deadline
+
+        val handshakeOnly = mutableListOf<WarpRoute>()
+        val ruFallbacks = mutableListOf<Pair<WarpRoute, ExitInfo>>()
+        var mtuRetriesLeft = MTU_RETRY_CANDIDATES
+        var sawHandshake = false
+        var lastFailure: String? = null
+        var attempts = 0
+        val failedFamilies = HashSet<String>()
+        val tried = HashSet<String>()
+
+        fun canAttempt() = timeLeft() && attempts < MAX_VERIFY_ATTEMPTS
+        fun isRuExit(exit: ExitInfo?): Boolean = exit != null && RoutePool.isRuExit(exit.loc, exit.colo)
+        fun routeKey(route: WarpRoute): String = "${route.endpoint}|${route.params.mode.id}|${route.mtu}"
+
+        /** Returns true once a verified tunnel is up and published as Connected. */
+        suspend fun tryRoute(route: WarpRoute): RouteAttempt {
+            if (route.endpoint == excludeEndpoint) return RouteAttempt.FAILED
+            val startMtu = settings.fixedMtu ?: route.mtu
+            val ladder = WarpConfig.mtuSteps(startMtu, allowLadder = settings.fixedMtu == null && mtuRetriesLeft > 0)
+            var stepsRun = 0
+            var ruSkipped = false
+            for ((stepIndex, mtu) in ladder.withIndex()) {
+                coroutineContext.ensureActive()
+                if (stepIndex > 0 && !canAttempt()) break
+                val candidate = route.copy(mtu = mtu)
+                if (!tried.add(routeKey(candidate))) continue
+                val profile = buildWarpProfile(account, candidate)
+                val note = if (stepIndex > 0) " · MTU $mtu" else ""
+                stage("Подключаемся к ${candidate.endpoint}$note…", profile)
+                attempts++
+                stepsRun++
+                when (val outcome = attemptBringUp(profile, checkTraffic = true, keepServiceOnFailure = true)) {
+                    is BringUp.Connected -> {
+                        val exit = outcome.exit
+                        if (settings.avoidRuExit && isRuExit(exit) && exit != null) {
+                            // The tunnel works, but the egress is in Russia. Keep it as a fallback
+                            // and look for a route that leaves through another country.
+                            sawHandshake = true
+                            val place = listOf(exit.colo, exit.loc).filter { it.isNotBlank() }.joinToString(" · ")
+                            lastFailure = "Выход через Россию ($place): других рабочих маршрутов не нашлось."
+                            if (ruFallbacks.none { routeKey(it.first) == routeKey(candidate) }) {
+                                ruFallbacks += candidate to exit
+                            }
+                            rememberBackup(candidate, sni, exit, verified = true)
+                            stage("Выход через Россию ($place) · ищем сервер с другим выходом…", profile)
+                            bringDownInternal(stopService = false)
+                            ruSkipped = true
+                            break
+                        }
+                        rememberAndSave(profile, candidate, sni, exit)
+                        return RouteAttempt.CONNECTED
+                    }
+                    BringUp.HandshakeOnly -> {
+                        sawHandshake = true
+                        failedFamilies += WarpEndpoints.familyOf(candidate.endpoint)
+                        val key = routeKey(candidate)
+                        if (handshakeOnly.none { routeKey(it) == key }) handshakeOnly += candidate
+                        lastFailure = "Рукопожатие с ${candidate.endpoint} прошло, но трафик через WARP не идёт."
+                        stage("Рукопожатие есть, но трафик не идёт · пробуем другой сервер…", profile)
+                    }
+                    is BringUp.Failed -> {
+                        lastFailure = outcome.message
+                        // A smaller MTU cannot help a handshake that never happened.
+                        break
+                    }
+                }
+            }
+            if (stepsRun > 1) mtuRetriesLeft = (mtuRetriesLeft - 1).coerceAtLeast(0)
+            return if (ruSkipped) RouteAttempt.RU_SKIPPED else RouteAttempt.FAILED
+        }
+
+        // Fast path: routes that already passed verification, active first, then backups.
+        // Russian-exit routes (known from an earlier check) go last when avoiding RU is enabled.
+        val poolCandidates = RoutePool.usableFor(
+            pool = freshPool(prefs.routePool),
+            maskMode = maskMode,
+            excludeEndpoints = setOfNotNull(excludeEndpoint),
+            maxAgeMs = REMEMBERED_MAX_AGE_MS,
+        ).let { list ->
+            if (settings.avoidRuExit) list.sortedWith(compareBy({ it.isRuExit }, { !it.verified }))
+            else list.sortedBy { !it.verified }
+        }
+        for (entry in poolCandidates) {
+            coroutineContext.ensureActive()
+            if (!canAttempt()) break
+            stage("Проверяем сохранённый сервер ${entry.endpoint}…")
+            val params = entry.toParams()
+            val hit = scanner.scan(listOf(entry.endpoint to params)).firstOrNull()
+            if (hit == null) {
+                updatePool(RoutePool.remove(prefs.routePool, entry))
+                continue
+            }
+            val route = WarpRoute(hit.endpoint, hit.params, hit.rttMs, entry.mtu)
+            when (tryRoute(route)) {
+                RouteAttempt.CONNECTED -> return
+                RouteAttempt.RU_SKIPPED -> Unit
+                RouteAttempt.FAILED -> updatePool(RoutePool.remove(prefs.routePool, entry))
+            }
+        }
+
+        val modes = maskMode.expanded()
+        // Families where edges already answered the probe are left to the next mask: data
+        // packets are identical for every mask, so a different family is the better next bet.
+        val reachedFamilies = HashSet<String>()
+        for ((modeIndex, mode) in modes.withIndex()) {
+            coroutineContext.ensureActive()
+            if (!canAttempt()) break
+            val params = mode.params(sni)
+            var routesInMode = 0
+            val seen = HashSet<String>()
+            for (batch in 0 until BATCHES_PER_MODE) {
+                coroutineContext.ensureActive()
+                if (!canAttempt() || routesInMode >= MAX_ROUTES_PER_MODE) break
+                val endpoints = WarpEndpoints.sample(ENDPOINTS_PER_BATCH).filter {
+                    it !in WarpEndpoints.wellKnown && seen.add(it) &&
+                        WarpEndpoints.familyOf(it) !in reachedFamilies
+                }
+                val batchEndpoints = buildList {
+                    if (batch == 0) {
+                        addAll(WarpEndpoints.wellKnown.filter { WarpEndpoints.familyOf(it) !in reachedFamilies })
+                    }
+                    addAll(endpoints)
+                }
+                if (batchEndpoints.isEmpty()) continue
+                val modeLabel = if (modes.size > 1) " ${modeIndex + 1}/${modes.size}" else ""
+                stage("Подбор сервера$modeLabel · маскировка ${mode.title}…")
+                var lastShown = -1
+                val hits = scanner.scan(batchEndpoints.map { it to params }) { done, total, found ->
+                    if (job?.isActive == true && (done == total || done - lastShown >= 6 || found > 0)) {
+                        lastShown = done
+                        _status.value = VpnStatus.Preparing(
+                            "Маскировка ${mode.title}$modeLabel · проверено $done из $total"
+                        )
+                    }
+                }
+                val usable = hits.filter { it.endpoint != excludeEndpoint }
+                if (usable.isEmpty()) continue
+                reachedFamilies += usable.map { WarpEndpoints.familyOf(it.endpoint) }
+                val remaining = usable.toMutableList()
+                while (remaining.isNotEmpty() && routesInMode < MAX_ROUTES_PER_MODE && canAttempt()) {
+                    coroutineContext.ensureActive()
+                    // Re-ranked after every failure so another family is tried before repeating a bad one.
+                    val next = orderWarpCandidates(remaining, failedFamilies, excludeEndpoint).firstOrNull() ?: break
+                    remaining.remove(next)
+                    routesInMode++
+                    when (tryRoute(WarpRoute(next.endpoint, next.params, next.rttMs))) {
+                        RouteAttempt.CONNECTED -> {
+                            // Keep other live edges from this batch as instant-failover backups.
+                            addBackupCandidates(remaining, sni, excludeEndpoint)
+                            return
+                        }
+                        RouteAttempt.RU_SKIPPED -> Unit
+                        RouteAttempt.FAILED -> Unit
+                    }
+                }
+            }
+        }
+
+        coroutineContext.ensureActive()
+        // A verified route with a Russian exit is still better than no connection at all.
+        for ((route, _) in ruFallbacks.take(MAX_SETTLE_ATTEMPTS)) {
+            coroutineContext.ensureActive()
+            val profile = buildWarpProfile(account, route)
+            stage("Другого выхода не нашлось · подключаемся через ${route.endpoint}…", profile)
+            val outcome = attemptBringUp(profile, checkTraffic = true, keepServiceOnFailure = true)
+            if (outcome is BringUp.Connected) {
+                rememberAndSave(profile, route, sni, outcome.exit)
+                return
+            }
+        }
+
+        // Nothing carried traffic. Restore the first route that at least completed the handshake
+        // when it still comes up, and let the UI say plainly that traffic is not confirmed.
+        for (route in handshakeOnly.take(MAX_SETTLE_ATTEMPTS)) {
+            coroutineContext.ensureActive()
+            val profile = buildWarpProfile(account, route)
+            stage("Трафик не подтверждён · пробуем удержать ${route.endpoint}…", profile)
+            val outcome = attemptBringUp(profile, checkTraffic = false, keepServiceOnFailure = true)
+            if (outcome is BringUp.Connected) {
+                store.add(profile, makeActive = true)
+                return
+            }
+        }
+        throw IllegalStateException(warpFailureMessage(sawHandshake, lastFailure))
+    }
+
+    /**
+     * Uses the saved WARP account. When none exists (or a starter account is due for an upgrade)
+     * Cloudflare's registration API is tried with a short budget; if the network blocks it, a
+     * pre-generated [StarterAccounts] device is used instead so mobile-data users still connect.
+     */
+    private suspend fun ensureWarpAccount(stage: (String) -> Unit): WarpAccount {
+        val saved = prefs.warpAccount
+        val now = System.currentTimeMillis()
+        if (saved != null && (!saved.starter || prefs.starterOnlyUntil > now)) return saved
+        if (saved == null && prefs.starterOnlyUntil > now) {
+            stage("Готовим готовый WARP-аккаунт…")
+            return activateStarterAccount(stage)
+        }
+
+        stage(if (saved == null) "Регистрируем бесплатный WARP-аккаунт…" else "Обновляем WARP-аккаунт…")
+        val registered = try {
+            warpApi.register(
+                onRetry = { stage("Пробуем резервный маршрут к Cloudflare…") },
+                budgetMs = REGISTRATION_BUDGET_MS,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "WARP registration unavailable, keeping starter fallback", e)
+            if (saved != null) {
+                prefs.starterOnlyUntil = now + STARTER_RETRY_WINDOW_MS
+                return saved
+            }
+            stage("API WARP недоступен из сети · используем готовый WARP-аккаунт…")
+            return activateStarterAccount(stage)
+        }
+
+        prefs.warpAccount = registered
+        prefs.starterOnlyUntil = 0L
+        val license = prefs.warpPlusKey
+        if (license != null) {
+            stage("Активируем WARP+…")
+            runCatching { warpApi.applyLicense(registered, license) }.onSuccess { info ->
+                prefs.warpAccountType = info.accountType.ifBlank { if (info.warpPlus) "plus" else "free" }
+                _warpPlus.value = info.warpPlus || info.accountType != "free"
+            }
+        }
+        return registered
+    }
+
+    private fun activateStarterAccount(stage: (String) -> Unit): WarpAccount {
+        val index = prefs.starterAccountIndex
+        val account = StarterAccounts.pick(index)
+        prefs.starterAccountIndex = index + 1
+        prefs.warpAccount = account
+        prefs.starterOnlyUntil = System.currentTimeMillis() + STARTER_RETRY_WINDOW_MS
+        prefs.warpAccountType = "free"
+        _warpPlus.value = false
+        stage("Готовый WARP-аккаунт готов · подбираем сервер…")
+        return account
+    }
+
+    private fun buildWarpProfile(account: WarpAccount, route: WarpRoute): Profile {
+        val settings = prefs.settings
+        val config = WarpConfig.render(
+            account = account,
+            endpoint = route.endpoint,
+            params = route.params,
+            dns = settings.dns.servers,
+            mtu = route.mtu,
+            ipv6 = settings.ipv6,
+        )
+        val summary = buildString {
+            append("Jc ${route.params.jc} · ${route.params.jmin}–${route.params.jmax}")
+            when {
+                route.params.cps.isNotEmpty() -> append(" · ${route.params.mode.shortTitle} · I1–I5")
+                route.params.i1 != null -> append(" · ${route.params.mode.shortTitle}-маска")
+            }
+            if (route.mtu != WarpConfig.DEFAULT_MTU) append(" · MTU ${route.mtu}")
+            if (!settings.ipv6) append(" · IPv4")
+        }
+        val existing = store.profiles.value.firstOrNull {
+            it.kind == ProfileKind.WARP && it.endpoint == route.endpoint &&
+                it.config.contains("PrivateKey = ${account.privateKey}")
+        }
+        return existing?.copy(
+            config = config,
+            maskId = route.params.mode.id,
+            obfuscationSummary = summary,
+            pingMs = route.rttMs,
+        ) ?: Profile(
+            name = store.uniqueName("WARP · ${route.params.mode.shortTitle}"),
+            kind = ProfileKind.WARP,
+            config = config,
+            endpoint = route.endpoint,
+            maskId = route.params.mode.id,
+            obfuscationSummary = summary,
+            pingMs = route.rttMs,
+        )
+    }
+
+    private fun routeToRemembered(route: WarpRoute, sni: String?, exit: ExitInfo?, verified: Boolean): RememberedRoute =
+        RememberedRoute(
+            endpoint = route.endpoint,
+            maskId = route.params.mode.id,
+            jc = route.params.jc,
+            jmin = route.params.jmin,
+            jmax = route.params.jmax,
+            i1Hex = route.params.i1Hex(),
+            sni = sni,
+            pingMs = route.rttMs,
+            mtu = route.mtu,
+            cps = route.params.cps,
+            exitCountry = exit?.loc?.takeIf { it.isNotBlank() },
+            exitColo = exit?.colo?.takeIf { it.isNotBlank() },
+            exitIp = exit?.ip?.takeIf { it.isNotBlank() },
+            verified = verified,
+        )
+
+    private fun rememberAndSave(profile: Profile, route: WarpRoute, sni: String?, exit: ExitInfo?) {
+        store.add(profile, makeActive = true)
+        val entry = routeToRemembered(route, sni, exit, verified = true)
+        updatePool(RoutePool.upsert(prefs.routePool, entry, promote = true, limit = prefs.settings.poolSize))
+    }
+
+    /** Stores a route without making it active: RU fallbacks and unverified handshake backups. */
+    private fun rememberBackup(route: WarpRoute, sni: String?, exit: ExitInfo?, verified: Boolean) {
+        val entry = routeToRemembered(route, sni, exit, verified)
+        updatePool(RoutePool.upsert(prefs.routePool, entry, promote = false, limit = prefs.settings.poolSize))
+    }
+
+    /**
+     * Adds other live edges from the batch that just succeeded as backups (handshake-verified,
+     * so they stay visible as "по рукопожатию" until a real connection through them passes the
+     * traffic check). One backup per address family is preferred for diversity.
+     */
+    private fun addBackupCandidates(hits: List<EndpointScanner.Hit>, sni: String?, excludeEndpoint: String?) {
+        val limit = prefs.settings.poolSize
+        val current = freshPool(prefs.routePool)
+        val needed = limit - current.size
+        if (needed <= 0 || hits.isEmpty()) return
+        val existingEndpoints = current.mapTo(HashSet()) { it.endpoint }
+        val ordered = orderWarpCandidates(hits, excludeEndpoint = excludeEndpoint)
+            .filter { it.endpoint !in existingEndpoints }
+        if (ordered.isEmpty()) return
+        val picked = ArrayList<EndpointScanner.Hit>()
+        val seenFamilies = HashSet<String>()
+        for (hit in ordered) {
+            if (picked.size >= needed) break
+            if (seenFamilies.add(WarpEndpoints.familyOf(hit.endpoint))) picked += hit
+        }
+        for (hit in ordered) {
+            if (picked.size >= needed) break
+            if (picked.none { it.endpoint == hit.endpoint }) picked += hit
+        }
+        if (picked.isEmpty()) return
+        var pool = current
+        for (hit in picked) {
+            val route = RememberedRoute(
+                endpoint = hit.endpoint,
+                maskId = hit.params.mode.id,
+                jc = hit.params.jc,
+                jmin = hit.params.jmin,
+                jmax = hit.params.jmax,
+                i1Hex = hit.params.i1Hex(),
+                sni = sni,
+                pingMs = hit.rttMs,
+                mtu = prefs.settings.fixedMtu ?: WarpConfig.DEFAULT_MTU,
+                cps = hit.params.cps,
+                verified = false,
+            )
+            pool = RoutePool.upsert(pool, route, promote = false, limit = limit)
+        }
+        updatePool(pool)
+    }
+
+    private fun freshPool(pool: List<RememberedRoute>): List<RememberedRoute> {
+        val now = System.currentTimeMillis()
+        return pool.filter { now - it.savedAt < REMEMBERED_MAX_AGE_MS }
+    }
+
+    private fun updatePool(pool: List<RememberedRoute>) {
+        val fresh = freshPool(pool)
+        prefs.routePool = fresh
+        _routePool.value = fresh
+    }
+
+    // ---------------------------------------------------------------- tunnel lifecycle
+
+    private suspend fun connectWithProfile(profile: Profile) {
+        when (val outcome = attemptBringUp(profile, checkTraffic = false)) {
+            is BringUp.Connected -> Unit
+            is BringUp.Failed -> fail(outcome.message)
+            BringUp.HandshakeOnly -> fail("Сервер ${profile.endpoint} не пропускает трафик.")
+        }
+    }
+
+    /**
+     * Brings the tunnel up with [profile], waits for the first handshake and, for WARP profiles
+     * with [checkTraffic], checks that real traffic reaches Cloudflare through the tunnel before
+     * reporting Connected. On failure the tunnel is closed; with [keepServiceOnFailure] the
+     * foreground VpnService stays alive so the next failover attempt can reuse it.
+     */
+    private suspend fun attemptBringUp(
+        profile: Profile,
+        checkTraffic: Boolean = profile.kind == ProfileKind.WARP,
+        keepServiceOnFailure: Boolean = false,
+    ): BringUp {
+        val config = try {
+            Config.parse(BufferedReader(StringReader(profile.config.trim() + "\n")))
+        } catch (e: Exception) {
+            return BringUp.Failed("В конфигурации «${profile.name}» есть ошибка: ${e.message ?: "не удалось разобрать файл"}")
+        }
+
+        val started = establish { backend.setState(tunnel, Tunnel.State.UP, config) == Tunnel.State.UP }
+        if (!started) {
+            bringDownInternal(stopService = !keepServiceOnFailure)
+            return BringUp.Failed("Android не разрешил создать VPN-интерфейс. Проверьте, что разрешение VPN выдано, и попробуйте снова.")
+        }
+
+        _status.value = VpnStatus.Preparing("Ожидаем рукопожатие с сервером…", profile.id, profile.name)
+        NotificationHelper.update(appContext, "Подключение к ${profile.endpoint}…")
+
+        val handshakeOk = waitForHandshake()
+        coroutineContext.ensureActive()
+        if (!handshakeOk) {
+            bringDownInternal(stopService = !keepServiceOnFailure)
+            return BringUp.Failed("Сервер ${profile.endpoint} не ответил на подключение.")
+        }
+
+        var exit: ExitInfo? = null
+        if (checkTraffic) {
+            _status.value = VpnStatus.Preparing(
+                "Рукопожатие есть · проверяем, идёт ли трафик через WARP…",
+                profile.id, profile.name,
+            )
+            exit = probeWarpTraffic()
+            coroutineContext.ensureActive()
+            if (exit == null) {
+                Log.i(TAG, "Handshake with ${profile.endpoint} succeeded but no WARP traffic flowed")
+                bringDownInternal(stopService = !keepServiceOnFailure)
+                return BringUp.HandshakeOnly
+            }
+        }
+
+        val isWarp = profile.kind == ProfileKind.WARP
+        _traffic.value = Traffic()
+        _status.value = VpnStatus.Connected(
+            profileId = profile.id,
+            profileName = profile.name,
+            endpoint = profile.endpoint,
+            pingMs = profile.pingMs,
+            maskSummary = profile.obfuscationSummary,
+            since = System.currentTimeMillis(),
+            isWarp = isWarp,
+            verified = if (isWarp) exit != null else true,
+            exit = exit,
+        )
+        NotificationHelper.update(
+            appContext,
+            if (isWarp && exit == null) "Рукопожатие есть · трафик не подтверждён · ${profile.endpoint}"
+            else "Соединение защищено · ${profile.endpoint}",
+        )
+        startMonitor(profile)
+        return BringUp.Connected(exit)
+    }
+
+    /**
+     * Brings a VPN interface up, retrying while Android finishes tearing down the previous one
+     * ("Cannot set address" during quick swaps). Backend errors that are not about timing are
+     * rethrown; two failed routes in a row mean the interface itself cannot come up.
+     */
+    private suspend fun establish(block: () -> Boolean): Boolean {
+        var last: Exception? = null
+        for (attempt in 1..ESTABLISH_TRIES) {
+            coroutineContext.ensureActive()
+            try {
+                val up = tunnelMutex.withLock {
+                    selfStopping = true
+                    try {
+                        withContext(Dispatchers.IO) { block() }
+                    } finally {
+                        selfStopping = false
+                    }
+                }
+                if (up) {
+                    establishFailures = 0
+                    return true
+                }
+                last = IllegalStateException("VPN interface did not come up")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: BackendException) {
+                throw e
+            } catch (e: Exception) {
+                if (e.refusesBackgroundStart()) throw e
+                last = e
+                Log.w(TAG, "establish failed (${e.message}), try $attempt of $ESTABLISH_TRIES")
+            }
+            if (attempt < ESTABLISH_TRIES) delay(ESTABLISH_RETRY_MS * attempt)
+        }
+        if (++establishFailures >= MAX_ESTABLISH_FAILURES) {
+            throw last ?: IllegalStateException("VPN interface did not come up")
+        }
+        return false
+    }
+
+    /** Android won't start a service for an app in the background; only the user can go on from there. */
+    private fun Throwable.refusesBackgroundStart(): Boolean =
+        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && this is ForegroundServiceStartNotAllowedException) ||
+            (this is IllegalStateException && message?.contains("Not allowed to start service") == true)
+
+    private suspend fun waitForHandshake(): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + HANDSHAKE_TIMEOUT_MS
+        while (SystemClock.elapsedRealtime() < deadline) {
+            coroutineContext.ensureActive()
+            val hs = withContext(Dispatchers.IO) { runCatching { backend.getLastHandshake(tunnel) }.getOrDefault(-1L) }
+            if (hs > 0L) return true
+            if (hs == -3L) return false // tunnel went away
+            delay(180)
+        }
+        return false
+    }
+
+    // ---------------------------------------------------------------- traffic verification
+
+    /**
+     * True only when a trace request sent through the tunnel reports Cloudflare WARP traffic.
+     * The TLS handshake to 1.1.1.1 also needs full-size packets, which makes this an MTU check.
+     */
+    private suspend fun probeWarpTraffic(): ExitInfo? {
+        val info = currentExit() ?: return null
+        return info.takeIf { it.warp }
+    }
+
+    /**
+     * Asks Cloudflare where our traffic leaves, over sockets bound to the VPN network. Unbound
+     * sockets can slip out through the physical network while Android switches tunnels, which
+     * reads as warp=off with our real address; that case gets one more try.
+     *
+     * The request goes to an address, not a name: a lookup through a tunnel that carries nothing
+     * cannot be interrupted and held this check for 19 s instead of the timeout.
+     */
+    private suspend fun currentExit(): ExitInfo? {
+        var info: ExitInfo? = null
+        for (attempt in 1..TRACE_TRIES) {
+            val network = awaitVpnNetwork() ?: return null
+            val started = System.currentTimeMillis()
+            info = traceVia(network)
+            if (info?.warp == true) return info
+            // A slow failure is a real one; a fast one is the old VPN network going away.
+            if (info == null && System.currentTimeMillis() - started > FAST_FAILURE_MS) return null
+            if (attempt < TRACE_TRIES) delay(TRACE_RETRY_MS)
+        }
+        return info
+    }
+
+    private fun traceVia(network: Network): ExitInfo? = runCatching {
+        val client = traceClient.newBuilder().socketFactory(network.socketFactory).build()
+        val request = Request.Builder().url(TRACE_URL).build()
+        client.newCall(request).execute().use { response ->
+            if (response.isSuccessful) ExitInfo.parse(response.body?.string().orEmpty()) else null
+        }
+    }.getOrNull()
+
+    private suspend fun awaitVpnNetwork(): Network? {
+        val deadline = System.currentTimeMillis() + VPN_NETWORK_WAIT_MS
+        while (System.currentTimeMillis() < deadline) {
+            @Suppress("DEPRECATION") // allNetworks is the simplest way to list current networks
+            val vpn = connectivity.allNetworks.firstOrNull {
+                connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+            if (vpn != null) return vpn
+            delay(100)
+        }
+        return null
+    }
+
+    // ---------------------------------------------------------------- monitor + stall failover
+
+    private fun startMonitor(profile: Profile) {
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
+            val sensitivity = prefs.settings.failoverSensitivity
+            val stallDetector = StallDetector(
+                windowMs = sensitivity.windowMs,
+                minTxBytes = sensitivity.minTxBytes,
+                maxHandshakeAgeSec = sensitivity.maxHandshakeAgeSec,
+            )
+            var tick = 0
+            while (isActive) {
+                delay(1000)
+                val current = _status.value
+                if (current !is VpnStatus.Connected || current.profileId != profile.id) break
+                val stats = runCatching { withContext(Dispatchers.IO) { backend.getStatistics(tunnel) } }.getOrNull()
+                val hs = runCatching { withContext(Dispatchers.IO) { backend.getLastHandshake(tunnel) } }.getOrDefault(0L)
+                if (hs == -3L) {
+                    // The service was torn down without our involvement.
+                    if (!selfStopping) failSilentlyDisconnected()
+                    break
+                }
+                val traffic = stats?.let { Traffic(it.totalRx(), it.totalTx()) }
+                if (traffic != null) _traffic.value = traffic
+                if (++tick % MONITOR_EVERY_S != 0) continue
+                if (!current.isWarp || !current.verified || traffic == null) continue
+
+                val suspicion = stallDetector.update(
+                    System.currentTimeMillis(), traffic.rxBytes, traffic.txBytes, hs.coerceAtLeast(0),
+                ) ?: continue
+                Log.i(TAG, "WARP session suspicious: $suspicion; re-checking traffic")
+                val fresh = probeWarpTraffic()
+                val still = _status.value
+                if (still !is VpnStatus.Connected || still.profileId != profile.id) break
+                if (fresh != null) {
+                    // Counters alone can be misleading; traffic does flow.
+                    stallDetector.reset()
+                    _status.value = still.copy(exit = fresh)
+                } else {
+                    Log.i(TAG, "WARP session stopped carrying traffic ($suspicion); failover=${prefs.settings.autoFailover}")
+                    if (!prefs.settings.autoFailover) {
+                        // Automatic failover is off: stay honest about the broken session instead
+                        // of switching routes behind the user's back.
+                        _status.value = still.copy(verified = false)
+                        NotificationHelper.update(appContext, "Трафик через WARP не идёт · ${still.endpoint}")
+                        break
+                    }
+                    failoverAfterStall(profile)
+                    break
+                }
+            }
+        }
+    }
+
+    /** Replaces a verified WARP session that stopped carrying traffic with another route. */
+    private fun failoverAfterStall(profile: Profile) {
+        if (connectJob?.isActive == true) return
+        // The stalled route is no longer trustworthy: drop it so the backup pool takes over.
+        updatePool(RoutePool.removeEndpoint(prefs.routePool, profile.endpoint))
+        connectJob = scope.launch {
+            monitorJob?.cancel()
+            monitorJob = null
+            _status.value = VpnStatus.Preparing(
+                "Связь через ${profile.endpoint} прервалась · подбираем новый сервер…",
+                profile.id, profile.name,
+            )
+            try {
+                // Keeps the VpnService alive while the config is swapped.
+                bringDownInternal(stopService = false)
+                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni, excludeEndpoint = profile.endpoint)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Failover after stall failed", e)
+                bringDownInternal()
+                fail(friendlyError(e))
+            }
+        }
+    }
+
+    private suspend fun bringDownInternal(stopService: Boolean = true) {
+        monitorJob?.cancel()
+        monitorJob = null
+        var stopped = false
+        var wasUp = false
+        tunnelMutex.withLock {
+            wasUp = runCatching { withContext(Dispatchers.IO) { backend.getState(tunnel) == Tunnel.State.UP } }.getOrDefault(false)
+            if (wasUp) {
+                selfStopping = true
+                try {
+                    if (stopService) {
+                        runCatching { withContext(Dispatchers.IO) { backend.setState(tunnel, Tunnel.State.DOWN, null) } }
+                    } else {
+                        // Keeps the foreground service alive for the next failover attempt.
+                        runCatching { withContext(Dispatchers.IO) { backend.closeTunnelKeepService(tunnel) } }
+                    }
+                    stopped = true
+                } finally {
+                    selfStopping = false
+                }
+            }
+        }
+        if (stopService) {
+            // Also stops a service that was kept alive between failed attempts.
+            runCatching { withContext(Dispatchers.IO) { GoBackend.stopIdleService() } }
+        }
+        // Give a stopped VpnService time to be destroyed before the next attempt starts it again.
+        if (wasUp && stopService) delay(SERVICE_SETTLE_MS)
+        _traffic.value = Traffic()
+        if (stopped && stopService) NotificationHelper.cancel(appContext)
+    }
+
+    /** Called by GoBackend when the VPN service is revoked (another VPN, system, Always-on off). */
+    private fun onTunnelLost() {
+        if (_status.value is VpnStatus.Disconnected || _status.value is VpnStatus.Disconnecting) return
+        scope.launch {
+            monitorJob?.cancel()
+            monitorJob = null
+            _traffic.value = Traffic()
+            _status.value = VpnStatus.Disconnected
+            NotificationHelper.cancel(appContext)
+        }
+    }
+
+    private fun fail(message: String) {
+        _status.value = VpnStatus.Failed(message)
+        NotificationHelper.cancel(appContext)
+    }
+
+    private fun failSilentlyDisconnected() {
+        _traffic.value = Traffic()
+        _status.value = VpnStatus.Disconnected
+        NotificationHelper.cancel(appContext)
+    }
+
+    // ---------------------------------------------------------------- error mapping
+
+    private fun friendlyBackendError(error: BackendException): String {
+        return when (error.reason) {
+            BackendException.Reason.VPN_NOT_AUTHORIZED ->
+                "Нет разрешения на VPN. Нажмите «Подключить» и подтвердите запрос Android."
+            BackendException.Reason.TUN_CREATION_ERROR ->
+                "Android не смог создать VPN-интерфейс. Возможно, уже работает другой VPN — отключите его и повторите."
+            BackendException.Reason.UNABLE_TO_START_VPN ->
+                "Не удалось запустить VPN-сервис. Попробуйте ещё раз."
+            BackendException.Reason.DNS_RESOLUTION_FAILURE ->
+                "Не удалось определить адрес сервера. Проверьте интернет-соединение."
+            BackendException.Reason.GO_ACTIVATION_ERROR_CODE ->
+                "Ядро AmneziaWG не смогло поднять туннель. Проверьте параметры конфигурации."
+            else -> error.message ?: "Ошибка VPN-ядра"
+        }
+    }
+
+    private fun friendlyWarpError(error: Throwable): String {
+        if (error is WarpApiException) {
+            val detail = error.apiMessage ?: error.message
+            return "Cloudflare WARP API недоступен из вашей сети ($detail). Приложение всё равно попробует подключиться через готовый WARP-аккаунт."
+        }
+        return "Cloudflare WARP недоступен из вашей сети (${error.message ?: "нет соединения"}). Проверьте подключение или попробуйте другую сеть."
+    }
+
+    private fun friendlyError(error: Throwable): String = when (error) {
+        is WarpApiException -> friendlyWarpError(error)
+        is BackendException -> friendlyBackendError(error)
+        is IllegalStateException -> error.message ?: "Не удалось создать конфигурацию"
+        else -> if (error.refusesBackgroundStart()) {
+            "Android запретил запускать VPN из фона. Откройте приложение и нажмите «Подключить» ещё раз."
+        } else error.message ?: "Не удалось подключиться"
+    }
+
+    private fun describeLicense(info: WarpPlusResult): String = when {
+        info.warpPlus -> "WARP+ активирован"
+        info.accountType.isNotBlank() && info.accountType != "free" -> "Ключ принят · тип аккаунта: ${info.accountType}"
+        else -> "Ключ принят, но WARP+ не активирован. Проверьте ключ."
+    }
+
+    companion object {
+        private const val TAG = "Kolyu4iy/Vpn"
+        private const val TUNNEL_NAME = "Kolyu4iyVPN"
+        private const val HANDSHAKE_TIMEOUT_MS = 6_000L
+        private const val ENDPOINTS_PER_BATCH = 48
+        private const val BATCHES_PER_MODE = 2
+        private const val MAX_ROUTES_PER_MODE = 4
+        private const val MAX_VERIFY_ATTEMPTS = 14
+        private const val WARP_SEARCH_BUDGET_MS = 90_000L
+        private const val REGISTRATION_BUDGET_MS = 12_000L
+        private val STARTER_RETRY_WINDOW_MS = TimeUnit.MINUTES.toMillis(15)
+        private const val MTU_RETRY_CANDIDATES = 1
+        private const val MAX_SETTLE_ATTEMPTS = 2
+        private val REMEMBERED_MAX_AGE_MS = TimeUnit.DAYS.toMillis(7)
+
+        private const val TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
+        private const val TRACE_CONNECT_TIMEOUT_S = 3L
+        private const val TRACE_TIMEOUT_S = 4L
+        private const val TRACE_TRIES = 2
+        private const val TRACE_RETRY_MS = 1_000L
+        private const val FAST_FAILURE_MS = 2_000L
+        private const val VPN_NETWORK_WAIT_MS = 3_000L
+
+        private const val ESTABLISH_TRIES = 5
+        private const val ESTABLISH_RETRY_MS = 400L
+        private const val MAX_ESTABLISH_FAILURES = 2
+        private const val SERVICE_SETTLE_MS = 800L
+        private const val MONITOR_EVERY_S = 5
+    }
+}

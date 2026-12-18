@@ -1,0 +1,369 @@
+package com.kolyu4iy.vpn
+
+import android.app.Application
+import android.content.Intent
+import android.net.VpnService
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.kolyu4iy.vpn.core.AppSettings
+import com.kolyu4iy.vpn.core.ConfigGenerator
+import com.kolyu4iy.vpn.core.CustomServerRequest
+import com.kolyu4iy.vpn.core.DnsPreset
+import com.kolyu4iy.vpn.core.FailoverSensitivity
+import com.kolyu4iy.vpn.core.GeneratedCustomConfig
+import com.kolyu4iy.vpn.core.Profile
+import com.kolyu4iy.vpn.core.ProfileKind
+import com.kolyu4iy.vpn.core.RememberedRoute
+import com.kolyu4iy.vpn.core.VpnStatus
+import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.update.GitHubUpdater
+import com.kolyu4iy.vpn.core.update.UpdateChecker
+import com.kolyu4iy.vpn.core.update.UpdateState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+
+enum class MessageKind { INFO, SUCCESS, ERROR }
+
+sealed interface UiEvent {
+    data class Message(val text: String, val kind: MessageKind = MessageKind.INFO) : UiEvent
+    data class RequestVpnPermission(val intent: Intent) : UiEvent
+    data class InstallUpdate(val file: File) : UiEvent
+}
+
+/** What to run once the user grants the Android VPN permission. */
+sealed interface PendingAction {
+    data class Connect(val profile: Profile) : PendingAction
+    data class Warp(val mode: MaskMode, val sni: String?) : PendingAction
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val app = application as Kolyu4iyApp
+    val controller = app.controller
+    val store = app.profileStore
+    val prefs = app.preferences
+
+    val status: StateFlow<VpnStatus> = controller.status
+    val traffic = controller.traffic
+    val profiles = store.profiles
+    val activeId = store.activeId
+    val warpPlus = controller.warpPlus
+    val awgVersion = controller.awgVersion
+    val routePool: StateFlow<List<RememberedRoute>> = controller.routePool
+
+    private val _settings = MutableStateFlow(prefs.settings)
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
+    val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+
+    private val updater = GitHubUpdater(application)
+    private var updateJob: Job? = null
+
+    val activeProfile: StateFlow<Profile?> = combine(profiles, activeId) { list, id ->
+        list.firstOrNull { it.id == id } ?: list.firstOrNull()
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+
+    private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
+    val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    private var pendingAction: PendingAction? = null
+    private var lastAction: PendingAction? = null
+
+    init {
+        if (prefs.settings.autoCheckUpdates && updateRepoOrNull() != null) {
+            viewModelScope.launch {
+                delay(1500)
+                if (_updateState.value is UpdateState.Idle) checkForUpdates(manual = false)
+            }
+        }
+    }
+
+    fun message(text: String, kind: MessageKind = MessageKind.INFO) {
+        _events.tryEmit(UiEvent.Message(text, kind))
+    }
+
+    // ---------------------------------------------------------------- main power flow
+
+    fun onPowerClick() {
+        when (status.value) {
+            is VpnStatus.Connected, is VpnStatus.Disconnecting -> {
+                controller.disconnect()
+                return
+            }
+            is VpnStatus.Preparing -> {
+                controller.cancelPending()
+                return
+            }
+            else -> Unit
+        }
+        val profile = activeProfile.value
+        if (profile != null) connect(profile) else generateWarpAndConnect(MaskMode.AUTO, null)
+    }
+
+    /** Repeats whatever failed last (used by the "Повторить" button on the error card). */
+    fun retryLast() {
+        val action = lastAction
+        if (action != null) runWithPermission(action) else onPowerClick()
+    }
+
+    fun dismissError() = controller.dismissError()
+
+    fun connect(profile: Profile) {
+        store.setActive(profile.id)
+        runWithPermission(PendingAction.Connect(profile))
+    }
+
+    fun generateWarpAndConnect(mode: MaskMode, sni: String?) {
+        runWithPermission(PendingAction.Warp(mode, sni?.trim()?.ifEmpty { null }))
+    }
+
+    private fun runWithPermission(action: PendingAction) {
+        lastAction = action
+        val intent = VpnService.prepare(getApplication())
+        if (intent != null) {
+            pendingAction = action
+            _events.tryEmit(UiEvent.RequestVpnPermission(intent))
+        } else {
+            execute(action)
+        }
+    }
+
+    fun onVpnPermissionResult(granted: Boolean) {
+        val action = pendingAction
+        pendingAction = null
+        if (granted && action != null) {
+            execute(action)
+        } else if (!granted) {
+            message("Без разрешения Android на VPN подключение невозможно", MessageKind.ERROR)
+        }
+    }
+
+    private fun execute(action: PendingAction) {
+        when (action) {
+            is PendingAction.Connect -> controller.connect(action.profile)
+            is PendingAction.Warp -> controller.generateWarpAndConnect(action.mode, action.sni)
+        }
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    private fun refreshSettings() {
+        _settings.value = prefs.settings
+    }
+
+    fun setMtu(value: Int) {
+        prefs.mtu = value
+        refreshSettings()
+    }
+
+    fun setIpv6(enabled: Boolean) {
+        prefs.ipv6Enabled = enabled
+        refreshSettings()
+    }
+
+    fun setDns(preset: DnsPreset) {
+        prefs.dnsPreset = preset
+        refreshSettings()
+    }
+
+    fun setAvoidRuExit(enabled: Boolean) {
+        prefs.avoidRuExit = enabled
+        refreshSettings()
+    }
+
+    fun setAutoFailover(enabled: Boolean) {
+        prefs.autoFailover = enabled
+        refreshSettings()
+    }
+
+    fun setFailoverSensitivity(value: FailoverSensitivity) {
+        prefs.failoverSensitivity = value
+        refreshSettings()
+    }
+
+    fun setPoolSize(value: Int) {
+        prefs.poolSize = value
+        controller.trimRoutePool()
+        refreshSettings()
+    }
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        prefs.autoCheckUpdates = enabled
+        refreshSettings()
+    }
+
+    fun setUpdateRepo(value: String) {
+        prefs.updateRepo = value
+        refreshSettings()
+    }
+
+    fun clearRoutePool() {
+        controller.clearRoutePool()
+        message("Резервные маршруты очищены")
+    }
+
+    // ---------------------------------------------------------------- in-app updates
+
+    private fun updateRepoOrNull(): String? =
+        UpdateChecker.normalizeRepo(prefs.updateRepo.ifBlank { BuildConfig.UPDATE_REPO })
+
+    fun checkForUpdates(manual: Boolean = true) {
+        val repo = updateRepoOrNull()
+        if (repo == null) {
+            val text = "Укажите репозиторий GitHub в формате «владелец/репозиторий» в настройках обновлений"
+            _updateState.value = UpdateState.Failed(text)
+            if (manual) message(text, MessageKind.ERROR)
+            return
+        }
+        if (updateJob?.isActive == true) return
+        updateJob = viewModelScope.launch {
+            _updateState.value = UpdateState.Checking
+            val fetched = withContext(Dispatchers.IO) { runCatching { updater.fetchLatest(repo) } }
+            fetched.onSuccess { info ->
+                if (UpdateChecker.isNewer(info.versionName, info.versionCode, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)) {
+                    _updateState.value = UpdateState.Available(info)
+                    if (manual) message("Доступно обновление ${info.displayVersion}", MessageKind.SUCCESS)
+                } else {
+                    _updateState.value = UpdateState.UpToDate(BuildConfig.VERSION_NAME)
+                    if (manual) message("Установлена последняя версия ${BuildConfig.VERSION_NAME}", MessageKind.SUCCESS)
+                }
+            }.onFailure { error ->
+                if (error is CancellationException) throw error
+                val text = UpdateChecker.describeError(error)
+                _updateState.value = UpdateState.Failed(text)
+                if (manual) message("Не удалось проверить обновления: $text", MessageKind.ERROR)
+            }
+        }
+    }
+
+    fun downloadUpdate() {
+        val available = _updateState.value as? UpdateState.Available ?: return
+        if (updateJob?.isActive == true) return
+        updateJob = viewModelScope.launch {
+            _updateState.value = UpdateState.Downloading(available.info, 0)
+            try {
+                val file = withContext(Dispatchers.IO) {
+                    updater.download(available.info) { percent ->
+                        _updateState.value = UpdateState.Downloading(available.info, percent)
+                    }
+                }
+                _updateState.value = UpdateState.Ready(available.info, file)
+                _events.tryEmit(UiEvent.InstallUpdate(file))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                val text = UpdateChecker.describeError(e, fallback = "Не удалось скачать обновление")
+                _updateState.value = UpdateState.Failed(text)
+                message(text, MessageKind.ERROR)
+            }
+        }
+    }
+
+    /** Re-triggers installation of an already downloaded update (for example after granting permission). */
+    fun installReadyUpdate() {
+        val ready = _updateState.value as? UpdateState.Ready ?: return
+        _events.tryEmit(UiEvent.InstallUpdate(ready.file))
+    }
+
+    // ---------------------------------------------------------------- custom server
+
+    fun generateCustom(request: CustomServerRequest): Result<GeneratedCustomConfig> =
+        runCatching { ConfigGenerator.generateCustom(request) }
+
+    /** Saves a generated custom-server profile and connects immediately (asks for VPN permission). */
+    fun saveAndConnectCustom(request: CustomServerRequest, generated: GeneratedCustomConfig) {
+        val profile = customProfile(request, generated)
+        store.add(profile, makeActive = true)
+        message("Профиль «${profile.name}» сохранён", MessageKind.SUCCESS)
+        runWithPermission(PendingAction.Connect(profile))
+    }
+
+    fun saveCustomOnly(request: CustomServerRequest, generated: GeneratedCustomConfig) {
+        val profile = customProfile(request, generated)
+        store.add(profile, makeActive = true)
+        message("Профиль «${profile.name}» сохранён", MessageKind.SUCCESS)
+    }
+
+    private fun customProfile(request: CustomServerRequest, generated: GeneratedCustomConfig): Profile {
+        val baseName = request.name.trim().ifBlank { "Свой сервер" }
+        return Profile(
+            name = store.uniqueName(baseName),
+            kind = ProfileKind.CUSTOM,
+            config = generated.config,
+            endpoint = generated.endpoint,
+            maskId = request.mask.id,
+            obfuscationSummary = generated.obfuscationSummary,
+            clientPublicKey = generated.clientPublicKey,
+            serverSnippet = generated.serverSnippet,
+        )
+    }
+
+    // ---------------------------------------------------------------- import
+
+    /** Validates and saves a `.conf`. Returns an error message, or null on success. */
+    fun importConfig(text: String, name: String?, connectNow: Boolean): String? {
+        if (text.isBlank()) return "Вставьте текст конфигурации или выберите файл .conf"
+        val parsed = try {
+            ConfigGenerator.parseImported(text)
+        } catch (e: Exception) {
+            return "Не удалось разобрать конфигурацию: ${e.message ?: "неизвестная ошибка"}"
+        }
+        val baseName = name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: parsed.host.takeIf { it.isNotBlank() && it.length <= 28 }
+            ?: "Импорт"
+        val profile = Profile(
+            name = store.uniqueName(baseName),
+            kind = ProfileKind.IMPORTED,
+            config = text.replace("\r\n", "\n").trim() + "\n",
+            endpoint = parsed.endpoint,
+            maskId = "custom",
+            obfuscationSummary = parsed.obfuscationSummary,
+        )
+        store.add(profile, makeActive = true)
+        message("Профиль «${profile.name}» добавлен", MessageKind.SUCCESS)
+        if (connectNow) runWithPermission(PendingAction.Connect(profile))
+        return null
+    }
+
+    // ---------------------------------------------------------------- profiles
+
+    fun deleteProfile(profile: Profile) {
+        val current = status.value
+        if (current is VpnStatus.Connected && current.profileId == profile.id) controller.disconnect()
+        store.delete(profile.id)
+        message("Профиль «${profile.name}» удалён")
+    }
+
+    // ---------------------------------------------------------------- WARP+
+
+    fun applyWarpPlusKey(key: String) {
+        controller.applyWarpPlusKey(key) { result ->
+            result.onSuccess { message(it, MessageKind.SUCCESS) }
+                .onFailure { message(it.message ?: "Не удалось применить ключ", MessageKind.ERROR) }
+        }
+    }
+
+    fun forgetWarpPlusKey() {
+        controller.forgetWarpPlusKey()
+        message("Ключ WARP+ удалён с устройства")
+    }
+
+    fun resetWarpAccount() {
+        controller.resetWarpAccount()
+        message("WARP-аккаунт и резервные маршруты сброшены. Новый аккаунт будет создан при следующем подключении")
+    }
+}
