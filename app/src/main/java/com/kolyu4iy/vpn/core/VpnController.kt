@@ -951,8 +951,12 @@ class VpnController(
      * The TLS handshake to 1.1.1.1 also needs full-size packets, which makes this an MTU check.
      */
     private suspend fun probeWarpTraffic(): ExitInfo? {
-        val info = currentExit() ?: return null
-        return info.takeIf { it.warp }
+        repeat(2) { attempt ->
+            val info = currentExit()
+            if (info?.warp == true) return info
+            if (attempt == 0) delay(700)
+        }
+        return null
     }
 
     /**
@@ -1253,25 +1257,25 @@ class VpnController(
     companion object {
         private const val TAG = "Kolyu4iy/Vpn"
         private const val TUNNEL_NAME = "Kolyu4iyVPN"
-        private const val HANDSHAKE_TIMEOUT_MS = 6_000L
-        private const val ENDPOINTS_PER_BATCH = 48
-        private const val BATCHES_PER_MODE = 2
-        private const val MAX_ROUTES_PER_MODE = 4
-        private const val MAX_VERIFY_ATTEMPTS = 14
-        private const val WARP_SEARCH_BUDGET_MS = 90_000L
+        private const val HANDSHAKE_TIMEOUT_MS = 7_000L
+        private const val ENDPOINTS_PER_BATCH = 64
+        private const val BATCHES_PER_MODE = 3
+        private const val MAX_ROUTES_PER_MODE = 5
+        private const val MAX_VERIFY_ATTEMPTS = 18
+        private const val WARP_SEARCH_BUDGET_MS = 120_000L
         private const val REGISTRATION_BUDGET_MS = 12_000L
         private val STARTER_RETRY_WINDOW_MS = TimeUnit.MINUTES.toMillis(15)
-        private const val MTU_RETRY_CANDIDATES = 1
-        private const val MAX_SETTLE_ATTEMPTS = 2
+        private const val MTU_RETRY_CANDIDATES = 2
+        private const val MAX_SETTLE_ATTEMPTS = 3
         private val REMEMBERED_MAX_AGE_MS = TimeUnit.DAYS.toMillis(7)
 
         private const val TRACE_URL = "https://1.1.1.1/cdn-cgi/trace"
         private const val TRACE_CONNECT_TIMEOUT_S = 3L
         private const val TRACE_TIMEOUT_S = 4L
-        private const val TRACE_TRIES = 2
+        private const val TRACE_TRIES = 3
         private const val TRACE_RETRY_MS = 1_000L
         private const val FAST_FAILURE_MS = 2_000L
-        private const val VPN_NETWORK_WAIT_MS = 3_000L
+        private const val VPN_NETWORK_WAIT_MS = 4_000L
 
         private const val ESTABLISH_TRIES = 5
         private const val ESTABLISH_RETRY_MS = 400L

@@ -105,7 +105,8 @@ data class RememberedRoute(
 enum class DnsPreset(val id: String, val title: String, val servers: List<String>) {
     CLOUDFLARE("cloudflare", "Cloudflare", listOf("1.1.1.1", "1.0.0.1")),
     GOOGLE("google", "Google", listOf("8.8.8.8", "8.8.4.4")),
-    QUAD9("quad9", "Quad9", listOf("9.9.9.9", "149.112.112.112"));
+    QUAD9("quad9", "Quad9", listOf("9.9.9.9", "149.112.112.112")),
+    ADGUARD("adguard", "AdGuard", listOf("94.140.14.14", "94.140.15.15"));
 
     companion object {
         fun fromId(id: String?): DnsPreset = entries.firstOrNull { it.id == id } ?: CLOUDFLARE
