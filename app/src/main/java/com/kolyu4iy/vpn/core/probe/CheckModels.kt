@@ -45,6 +45,8 @@ object ProbeTargets {
         ProbeTarget("gemini.google.com", "https://gemini.google.com/"),
         ProbeTarget("speedtest.net", "https://www.speedtest.net/"),
         ProbeTarget("telegram.org", "https://telegram.org/"),
+        ProbeTarget("api.telegram.org", "https://api.telegram.org/"),
+        ProbeTarget("t.me", "https://t.me/"),
         ProbeTarget("ozon.ru", "https://www.ozon.ru/"),
     )
 

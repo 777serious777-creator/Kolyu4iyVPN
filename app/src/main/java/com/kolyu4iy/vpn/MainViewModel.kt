@@ -242,6 +242,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSettings()
     }
 
+    fun applyTelegramPreset() {
+        prefs.mtu = 1200
+        prefs.ipv6Enabled = false
+        prefs.dnsPreset = com.kolyu4iy.vpn.core.DnsPreset.CLOUDFLARE
+        prefs.avoidRuExit = true
+        prefs.autoFailover = true
+        prefs.failoverSensitivity = com.kolyu4iy.vpn.core.FailoverSensitivity.FAST
+        prefs.autoTunnelCheck = true
+        val selected = prefs.selectedServices.toMutableSet()
+        selected += "telegram"
+        prefs.selectedServices = com.kolyu4iy.vpn.core.ServiceCatalog.normalizeIds(selected)
+        refreshSettings()
+        refreshRoutingPlan()
+        message(
+            "Пресет для Telegram применён: IPv4, MTU 1200, DNS Cloudflare, без RU-выхода, быстрый failover. Переподключите VPN.",
+            MessageKind.SUCCESS,
+        )
+    }
+
     fun clearRoutePool() {
         controller.clearRoutePool()
         message("Резервные маршруты очищены")

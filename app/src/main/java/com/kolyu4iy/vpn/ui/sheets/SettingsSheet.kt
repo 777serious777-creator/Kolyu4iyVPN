@@ -195,8 +195,14 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
                 hint = "Сколько рабочих WARP-маршрутов помнить: один активный и остальные как резерв для мгновенного переключения.",
             )
             Spacer(Modifier.height(12.dp))
+            GhostButton(
+                text = "Применить пресет для Telegram",
+                onClick = vm::applyTelegramPreset,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
             NoticeBox(
-                "Если Telegram не открывается через WARP: выберите «Только IPv4», MTU 1200 или 1160 и DNS Cloudflare, включите «Избегать Россию» и переподключитесь. Часть операторов блокирует Telegram по IP даже через зарубежный WARP-выход — тогда поможет только собственный сервер (вкладка «Генератор»).",
+                "Если Telegram не открывается через WARP: нажмите пресет выше (IPv4, MTU 1200, DNS Cloudflare, без RU-выхода, быстрый failover), затем переподключите VPN. В режиме «Только выбранные сервисы» убедитесь, что Telegram отмечен. Часть операторов блокирует Telegram по IP даже через зарубежный WARP-выход — тогда поможет только собственный сервер (вкладка «Генератор») или другой конфиг.",
                 color = Teal,
             )
         }
@@ -219,6 +225,10 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
                     color = if (routingPlan.restrictsApps) Teal else TextMuted,
                 )
+            }
+            if (settings.routingMode == AppRoutingMode.SELECTED && "telegram" !in settings.selectedServices) {
+                Spacer(Modifier.height(8.dp))
+                NoticeBox("Telegram не выбран — его трафик не пойдёт через VPN в этом режиме. Отметьте «Telegram» или нажмите пресет для Telegram выше.", color = Amber)
             }
             if (settings.routingMode == AppRoutingMode.SELECTED) {
                 val context = LocalContext.current
