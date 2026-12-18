@@ -44,6 +44,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Description
@@ -51,9 +52,11 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -110,6 +113,7 @@ import com.kolyu4iy.vpn.ui.components.IconTile
 import com.kolyu4iy.vpn.ui.components.NeonButton
 import com.kolyu4iy.vpn.ui.components.PowerButton
 import com.kolyu4iy.vpn.ui.components.QuickTile
+import com.kolyu4iy.vpn.ui.sheets.CheckSheet
 import com.kolyu4iy.vpn.ui.sheets.GeneratorSheet
 import com.kolyu4iy.vpn.ui.sheets.ImportSheet
 import com.kolyu4iy.vpn.ui.sheets.ProfilesSheet
@@ -121,6 +125,7 @@ import com.kolyu4iy.vpn.ui.theme.Lime
 import com.kolyu4iy.vpn.ui.theme.Rose
 import com.kolyu4iy.vpn.ui.theme.Sky
 import com.kolyu4iy.vpn.ui.theme.Teal
+import com.kolyu4iy.vpn.ui.theme.Violet
 import com.kolyu4iy.vpn.ui.theme.TextMuted
 import com.kolyu4iy.vpn.ui.theme.TextPrimary
 import com.kolyu4iy.vpn.ui.theme.TextSecondary
@@ -129,7 +134,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
-private enum class MainSheet { Profiles, Generator, Import, Settings }
+private enum class MainSheet { Profiles, Generator, Import, Settings, Check }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -285,6 +290,14 @@ fun MainScreen(vm: MainViewModel) {
                     onProfiles = { sheet = MainSheet.Profiles },
                     onGenerate = { sheet = MainSheet.Generator },
                     onImport = { sheet = MainSheet.Import },
+                    onCheck = { sheet = MainSheet.Check },
+                )
+                Spacer(Modifier.height(18.dp))
+                TunnelActions(
+                    status = status,
+                    onRestart = vm::restartTunnels,
+                    onChangeEntry = vm::changeEntryPoints,
+                    onNewKeys = vm::newWarpKeys,
                 )
                 Spacer(Modifier.height(18.dp))
                 Footer(vm)
@@ -314,6 +327,7 @@ fun MainScreen(vm: MainViewModel) {
                     MainSheet.Generator -> GeneratorSheet(vm = vm, onClose = { sheet = null })
                     MainSheet.Import -> ImportSheet(vm = vm, onClose = { sheet = null })
                     MainSheet.Settings -> SettingsSheet(vm = vm, onClose = { sheet = null })
+                    MainSheet.Check -> CheckSheet(vm = vm, onClose = { sheet = null })
                 }
             }
         }
@@ -794,7 +808,13 @@ private fun StatCard(modifier: Modifier, icon: ImageVector, tint: Color, label: 
 // ------------------------------------------------------------------ quick actions + footer
 
 @Composable
-private fun QuickActions(profileCount: Int, onProfiles: () -> Unit, onGenerate: () -> Unit, onImport: () -> Unit) {
+private fun QuickActions(
+    profileCount: Int,
+    onProfiles: () -> Unit,
+    onGenerate: () -> Unit,
+    onImport: () -> Unit,
+    onCheck: () -> Unit,
+) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         QuickTile(
             icon = Icons.Rounded.Layers, title = "Профили",
@@ -808,6 +828,62 @@ private fun QuickActions(profileCount: Int, onProfiles: () -> Unit, onGenerate: 
         QuickTile(
             icon = Icons.Rounded.Description, title = "Импорт", caption = "файл .conf",
             tint = Teal, onClick = onImport,
+        )
+        QuickTile(
+            icon = Icons.Rounded.Search, title = "Проверка", caption = "Куда пойдёт запрос",
+            tint = Violet, onClick = onCheck,
+        )
+    }
+}
+
+/** Steer-like tunnel actions: restart all tunnels, change entry points, regenerate keys. */
+@Composable
+private fun TunnelActions(
+    status: VpnStatus,
+    onRestart: () -> Unit,
+    onChangeEntry: () -> Unit,
+    onNewKeys: () -> Unit,
+) {
+    GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconTile(Icons.Rounded.Router, Teal)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Туннели и действия",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = TextPrimary,
+                )
+                Text(
+                    "Перезапустить туннели · сменить точки входа · новые ключи",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                    color = TextSecondary,
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        GhostButton(
+            text = "Перезапустить туннели",
+            onClick = onRestart,
+            icon = Icons.Rounded.Refresh,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        GhostButton(
+            text = "Сменить точки входа",
+            onClick = onChangeEntry,
+            icon = Icons.Rounded.SwapHoriz,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(8.dp))
+        GhostButton(
+            text = "Новые ключи",
+            onClick = onNewKeys,
+            icon = Icons.Rounded.Autorenew,
+            modifier = Modifier.fillMaxWidth(),
         )
     }
 }

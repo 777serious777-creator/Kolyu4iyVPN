@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.VpnService
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.kolyu4iy.vpn.core.AppRoutingMode
 import com.kolyu4iy.vpn.core.AppSettings
 import com.kolyu4iy.vpn.core.ConfigGenerator
 import com.kolyu4iy.vpn.core.CustomServerRequest
@@ -14,8 +15,11 @@ import com.kolyu4iy.vpn.core.GeneratedCustomConfig
 import com.kolyu4iy.vpn.core.Profile
 import com.kolyu4iy.vpn.core.ProfileKind
 import com.kolyu4iy.vpn.core.RememberedRoute
+import com.kolyu4iy.vpn.core.RoutingPlan
 import com.kolyu4iy.vpn.core.VpnStatus
 import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.probe.CheckReport
+import com.kolyu4iy.vpn.core.probe.ProbeTarget
 import com.kolyu4iy.vpn.core.update.GitHubUpdater
 import com.kolyu4iy.vpn.core.update.UpdateChecker
 import com.kolyu4iy.vpn.core.update.UpdateState
@@ -66,6 +70,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _settings = MutableStateFlow(prefs.settings)
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _routingPlan = MutableStateFlow(controller.routingPlan())
+    val routingPlan: StateFlow<RoutingPlan> = _routingPlan.asStateFlow()
+
+    private val _checkReport = MutableStateFlow<CheckReport?>(null)
+    val checkReport: StateFlow<CheckReport?> = _checkReport.asStateFlow()
 
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
@@ -163,6 +173,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun refreshSettings() {
         _settings.value = prefs.settings
+        refreshRoutingPlan()
+    }
+
+    /** Re-reads the effective per-app routing plan (depends on installed packages). */
+    fun refreshRoutingPlan() {
+        _routingPlan.value = controller.routingPlan()
     }
 
     fun setMtu(value: Int) {
@@ -211,9 +227,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSettings()
     }
 
+    fun setRoutingMode(mode: AppRoutingMode) {
+        prefs.routingMode = mode
+        refreshSettings()
+    }
+
+    fun setSelectedServices(ids: Set<String>) {
+        prefs.selectedServices = ids
+        refreshSettings()
+    }
+
+    fun setAutoTunnelCheck(enabled: Boolean) {
+        prefs.autoTunnelCheck = enabled
+        refreshSettings()
+    }
+
     fun clearRoutePool() {
         controller.clearRoutePool()
         message("Резервные маршруты очищены")
+    }
+
+    // ---------------------------------------------------------------- Steer-like tunnel actions
+
+    fun restartTunnels() {
+        controller.restartTunnels()
+        message("Перезапускаем туннели…")
+    }
+
+    fun changeEntryPoints() {
+        controller.changeEntryPoints()
+        message("Меняем точки входа…")
+    }
+
+    fun newWarpKeys() {
+        controller.newKeys()
+        message("Создаём новые ключи WARP…")
+    }
+
+    // ---------------------------------------------------------------- diagnostics ("Проверка")
+
+    /** Runs the full Steer-like check (exit + standard targets, plus [custom] if given). */
+    fun runCheck(custom: ProbeTarget?) {
+        viewModelScope.launch {
+            val report = controller.runFullCheck(custom)
+            _checkReport.value = report
+        }
     }
 
     // ---------------------------------------------------------------- in-app updates

@@ -11,8 +11,11 @@ import android.util.Log
 import com.kolyu4iy.vpn.core.awg.AwgParams
 import com.kolyu4iy.vpn.core.awg.MaskMode
 import com.kolyu4iy.vpn.core.awg.WarpConfig
+import com.kolyu4iy.vpn.core.probe.CheckReport
+import com.kolyu4iy.vpn.core.probe.ConnectivityProbe
 import com.kolyu4iy.vpn.core.probe.EndpointScanner
 import com.kolyu4iy.vpn.core.probe.HandshakeProbe
+import com.kolyu4iy.vpn.core.probe.ProbeTarget
 import com.kolyu4iy.vpn.core.probe.WarpEndpoints
 import com.kolyu4iy.vpn.core.warp.StarterAccounts
 import com.kolyu4iy.vpn.core.warp.WarpAccount
@@ -70,6 +73,8 @@ sealed interface VpnStatus {
          */
         val verified: Boolean = false,
         val exit: ExitInfo? = null,
+        /** What per-app routing was actually applied when the tunnel came up. */
+        val routingSummary: String = "",
     ) : VpnStatus
     data class Failed(val message: String) : VpnStatus
 }
@@ -119,6 +124,7 @@ class VpnController(
 
     private var connectJob: Job? = null
     private var monitorJob: Job? = null
+    private var tunnelCheckJob: Job? = null
 
     /** Consecutive searches in which Android refused to bring the interface up; two in a row abort. */
     private var establishFailures = 0
@@ -241,15 +247,99 @@ class VpnController(
         if (_status.value is VpnStatus.Failed) _status.value = VpnStatus.Disconnected
     }
 
-    fun resetWarpAccount() {
-        prefs.clearWarpAccount()
+    /** Clears the saved WARP account; [keepLicense] keeps a stored WARP+ key for the new account. */
+    fun resetWarpAccount(keepLicense: Boolean = false) {
+        prefs.clearWarpAccount(keepLicense = keepLicense)
         _warpPlus.value = false
         _routePool.value = emptyList()
+    }
+
+    /** Resolves what per-app routing applies right now, based on installed packages. */
+    fun routingPlan(): RoutingPlan {
+        val settings = prefs.settings
+        val pm = appContext.packageManager
+        return AppRouting.plan(
+            mode = settings.routingMode,
+            selectedServiceIds = settings.selectedServices,
+            isInstalled = { pkg -> ServiceCatalog.isInstalled(pm, pkg) },
+            ownPackage = appContext.packageName,
+        )
     }
 
     /** Removes all remembered/backup WARP routes without touching the account or settings. */
     fun clearRoutePool() {
         updatePool(emptyList())
+    }
+
+    /** Steer-like "Перезапустить туннели": close the current tunnel set and search again. */
+    fun restartTunnels() {
+        if (connectJob?.isActive == true) return
+        connectJob = scope.launch {
+            _status.value = VpnStatus.Disconnecting
+            bringDownInternal()
+            _status.value = VpnStatus.Preparing("Перезапускаем туннели…")
+            try {
+                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Tunnel restart failed", e)
+                bringDownInternal()
+                fail(friendlyError(e))
+            }
+        }
+    }
+
+    /**
+     * Steer-like "Сменить точки входа": the current active endpoint is excluded from the
+     * search and a new one is picked (the old route stays available as a fallback).
+     */
+    fun changeEntryPoints() {
+        if (connectJob?.isActive == true) return
+        val exclude = (_status.value as? VpnStatus.Connected)?.endpoint
+        connectJob = scope.launch {
+            _status.value = VpnStatus.Disconnecting
+            bringDownInternal()
+            _status.value = VpnStatus.Preparing("Сменяем точки входа…")
+            try {
+                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni, excludeEndpoint = exclude)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "Entry point change failed", e)
+                bringDownInternal()
+                fail(friendlyError(e))
+            }
+        }
+    }
+
+    /** Steer-like "Новые ключи": regenerate the WARP account (keeping a WARP+ key) and reconnect. */
+    fun newKeys() {
+        if (connectJob?.isActive == true) return
+        connectJob = scope.launch {
+            _status.value = VpnStatus.Disconnecting
+            bringDownInternal()
+            _status.value = VpnStatus.Preparing("Создаём новые WARP-ключи…")
+            try {
+                resetWarpAccount(keepLicense = true)
+                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "New WARP keys failed", e)
+                bringDownInternal()
+                fail(friendlyError(e))
+            }
+        }
+    }
+
+    /**
+     * Steer-like "Проверить всё": runs exit checks (where our traffic leaves) and probes the
+     * standard blocked-service targets plus [customTarget] through the VPN tunnel and directly.
+     */
+    suspend fun runFullCheck(customTarget: ProbeTarget? = null): CheckReport {
+        val probe = ConnectivityProbe(appContext)
+        return probe.run(customTarget = customTarget, customOnly = false, onProgress = { })
     }
 
     /** Prunes expired routes and enforces the configured pool size. */
@@ -335,6 +425,7 @@ class VpnController(
         val probe = HandshakeProbe(
             privateKey = Key.fromBase64(account.privateKey).bytes,
             peerPublic = Key.fromBase64(account.peerPublicKey).bytes,
+            protect = { socket -> GoBackend.protectSocket(socket) },
         )
         val scanner = EndpointScanner(probe)
 
@@ -729,8 +820,14 @@ class VpnController(
         checkTraffic: Boolean = profile.kind == ProfileKind.WARP,
         keepServiceOnFailure: Boolean = false,
     ): BringUp {
+        val routing = routingPlan()
+        val routedConfig = if (routing.restrictsApps) {
+            AppRouting.injectIncludedApplications(profile.config, routing.includedPackages)
+        } else {
+            profile.config
+        }
         val config = try {
-            Config.parse(BufferedReader(StringReader(profile.config.trim() + "\n")))
+            Config.parse(BufferedReader(StringReader(routedConfig.trim() + "\n")))
         } catch (e: Exception) {
             return BringUp.Failed("В конфигурации «${profile.name}» есть ошибка: ${e.message ?: "не удалось разобрать файл"}")
         }
@@ -778,6 +875,7 @@ class VpnController(
             isWarp = isWarp,
             verified = if (isWarp) exit != null else true,
             exit = exit,
+            routingSummary = routing.summary,
         )
         NotificationHelper.update(
             appContext,
@@ -785,6 +883,7 @@ class VpnController(
             else "Соединение защищено · ${profile.endpoint}",
         )
         startMonitor(profile)
+        startTunnelCheck()
         return BringUp.Connected(exit)
     }
 
@@ -983,6 +1082,8 @@ class VpnController(
     private suspend fun bringDownInternal(stopService: Boolean = true) {
         monitorJob?.cancel()
         monitorJob = null
+        tunnelCheckJob?.cancel()
+        tunnelCheckJob = null
         var stopped = false
         var wasUp = false
         tunnelMutex.withLock {
@@ -1018,6 +1119,8 @@ class VpnController(
         scope.launch {
             monitorJob?.cancel()
             monitorJob = null
+            tunnelCheckJob?.cancel()
+            tunnelCheckJob = null
             _traffic.value = Traffic()
             _status.value = VpnStatus.Disconnected
             NotificationHelper.cancel(appContext)
@@ -1033,6 +1136,77 @@ class VpnController(
         _traffic.value = Traffic()
         _status.value = VpnStatus.Disconnected
         NotificationHelper.cancel(appContext)
+    }
+
+    // ---------------------------------------------------------------- periodic tunnel check
+
+    /**
+     * True when any non-VPN network has internet access (used to skip the periodic check).
+     */
+    private fun hasInternet(): Boolean {
+        val cm = connectivity ?: return false
+        return runCatching {
+            val nets = cm.allNetworks
+            nets.any { net ->
+                val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return@any false
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@any false
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Every 10 minutes while a verified WARP session is up, re-checks that the active route
+     * still carries traffic through WARP (a trace bound to the VPN network). A dead route is
+     * replaced: it is dropped from the pool and a new entry point is picked. The check is
+     * skipped when there is no internet.
+     */
+    private fun startTunnelCheck() {
+        if (!prefs.settings.autoTunnelCheck) return
+        tunnelCheckJob?.cancel()
+        tunnelCheckJob = scope.launch {
+            var nextCheck = System.currentTimeMillis() + TUNNEL_CHECK_INTERVAL_MS
+            while (isActive) {
+                delay(1000)
+                val current = _status.value
+                if (current !is VpnStatus.Connected || !current.isWarp || !current.verified) break
+                if (System.currentTimeMillis() < nextCheck) continue
+                nextCheck = System.currentTimeMillis() + TUNNEL_CHECK_INTERVAL_MS
+                if (!hasInternet()) continue
+                coroutineContext.ensureActive()
+                val still = runCatching { probeWarpTraffic() }.getOrNull()
+                val statusNow = _status.value
+                if (statusNow !is VpnStatus.Connected || statusNow.profileId != current.profileId) break
+                if (still != null) {
+                    val connected = statusNow as? VpnStatus.Connected
+                    if (connected == null) break
+                    if (connected.exit?.warp != true) {
+                        _status.value = connected.copy(exit = still)
+                    }
+                    continue
+                }
+                // The active route no longer carries traffic: replace it with a new entry point.
+                val endpoint = current.endpoint
+                Log.i(TAG, "Periodic WARP check: route $endpoint no longer carries traffic; replacing")
+                updatePool(RoutePool.removeEndpoint(prefs.routePool, endpoint))
+                connectJob?.cancel()
+                connectJob = scope.launch {
+                    _status.value = VpnStatus.Disconnecting
+                    bringDownInternal()
+                    _status.value = VpnStatus.Preparing("Маршрут $endpoint перестал нести трафик · подбираем новый…")
+                    try {
+                        generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni, excludeEndpoint = endpoint)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        Log.w(TAG, "Periodic tunnel replacement failed", e)
+                        bringDownInternal()
+                        fail(friendlyError(e))
+                    }
+                }
+                break
+            }
+        }
     }
 
     // ---------------------------------------------------------------- error mapping
@@ -1104,5 +1278,6 @@ class VpnController(
         private const val MAX_ESTABLISH_FAILURES = 2
         private const val SERVICE_SETTLE_MS = 800L
         private const val MONITOR_EVERY_S = 5
+        private val TUNNEL_CHECK_INTERVAL_MS = TimeUnit.MINUTES.toMillis(10)
     }
 }

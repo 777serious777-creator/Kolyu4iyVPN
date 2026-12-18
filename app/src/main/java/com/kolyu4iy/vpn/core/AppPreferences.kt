@@ -142,6 +142,12 @@ data class AppSettings(
     val poolSize: Int = DEFAULT_POOL_SIZE,
     val autoCheckUpdates: Boolean = true,
     val updateRepo: String = "",
+    /** Whole-device tunnel or only selected service apps. */
+    val routingMode: AppRoutingMode = AppRoutingMode.ALL,
+    /** Service preset ids selected for [AppRoutingMode.SELECTED]. */
+    val selectedServices: Set<String> = ServiceCatalog.DEFAULT_SERVICE_IDS,
+    /** Periodically verify that WARP still carries traffic and fail over if it does not. */
+    val autoTunnelCheck: Boolean = true,
 ) {
     /** Fixed MTU in bytes, or null when the automatic ladder is selected. */
     val fixedMtu: Int? get() = mtu.takeIf { it > 0 }
@@ -172,6 +178,9 @@ class AppPreferences(context: Context) {
                 .coerceIn(AppSettings.MIN_POOL_SIZE, AppSettings.MAX_POOL_SIZE),
             autoCheckUpdates = prefs.getBoolean(KEY_AUTO_UPDATE_CHECK, true),
             updateRepo = prefs.getString(KEY_UPDATE_REPO, "").orEmpty(),
+            routingMode = AppRoutingMode.fromId(prefs.getString(KEY_ROUTING_MODE, null)),
+            selectedServices = selectedServices,
+            autoTunnelCheck = prefs.getBoolean(KEY_AUTO_TUNNEL_CHECK, true),
         )
 
     var mtu: Int
@@ -215,6 +224,25 @@ class AppPreferences(context: Context) {
     var updateRepo: String
         get() = settings.updateRepo
         set(value) { prefs.edit().putString(KEY_UPDATE_REPO, value.trim()).apply() }
+
+    var routingMode: AppRoutingMode
+        get() = settings.routingMode
+        set(value) { prefs.edit().putString(KEY_ROUTING_MODE, value.id).apply() }
+
+    var selectedServices: Set<String>
+        get() {
+            val raw = prefs.getString(KEY_SELECTED_SERVICES, null) ?: return ServiceCatalog.DEFAULT_SERVICE_IDS
+            return ServiceCatalog.normalizeIds(raw.split(',').filter { it.isNotBlank() })
+        }
+        set(value) {
+            prefs.edit()
+                .putString(KEY_SELECTED_SERVICES, ServiceCatalog.normalizeIds(value).joinToString(","))
+                .apply()
+        }
+
+    var autoTunnelCheck: Boolean
+        get() = settings.autoTunnelCheck
+        set(value) { prefs.edit().putBoolean(KEY_AUTO_TUNNEL_CHECK, value).apply() }
 
     var warpAccount: WarpAccount?
         get() = prefs.getString(KEY_ACCOUNT, null)?.let { runCatching { WarpAccount.fromJson(it) }.getOrNull() }
@@ -286,15 +314,15 @@ class AppPreferences(context: Context) {
         prefs.edit().remove(KEY_ROUTE_POOL).remove(KEY_LAST_ROUTE).apply()
     }
 
-    fun clearWarpAccount() {
-        prefs.edit()
-            .remove(KEY_ACCOUNT)
-            .remove(KEY_WARP_PLUS)
-            .remove(KEY_ACCOUNT_TYPE)
-            .remove(KEY_LAST_ROUTE)
-            .remove(KEY_ROUTE_POOL)
-            .remove(KEY_STARTER_UNTIL)
-            .apply()
+    fun clearWarpAccount(keepLicense: Boolean = false) {
+        prefs.edit().apply {
+            remove(KEY_ACCOUNT)
+            remove(KEY_ACCOUNT_TYPE)
+            remove(KEY_LAST_ROUTE)
+            remove(KEY_ROUTE_POOL)
+            remove(KEY_STARTER_UNTIL)
+            if (!keepLicense) remove(KEY_WARP_PLUS)
+        }.apply()
     }
 
     companion object {
@@ -314,5 +342,8 @@ class AppPreferences(context: Context) {
         private const val KEY_POOL_SIZE = "setting_pool_size"
         private const val KEY_AUTO_UPDATE_CHECK = "setting_auto_update_check"
         private const val KEY_UPDATE_REPO = "setting_update_repo"
+        private const val KEY_ROUTING_MODE = "setting_routing_mode"
+        private const val KEY_SELECTED_SERVICES = "setting_selected_services"
+        private const val KEY_AUTO_TUNNEL_CHECK = "setting_auto_tunnel_check"
     }
 }

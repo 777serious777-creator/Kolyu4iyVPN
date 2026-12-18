@@ -64,6 +64,23 @@ Manrope / Unbounded / JetBrains Mono).
   и публикацию релиза `v<версия>` с APK и SHA-256 в описании (`.github/workflows/build.yml`).
 - **Постоянное уведомление** с кнопкой «Отключить», **плитка Quick Settings**, повторное
   подключение с сохранённого пула маршрутов (включая MTU).
+- **Маршрутизация по приложениям (похоже на Steer).** В настройках есть режим «Весь интернет»
+  и режим «Выбранные сервисы»: для выбранных сервисов (YouTube, Instagram, Telegram, Discord,
+  WhatsApp, TikTok, Facebook, X, ChatGPT, Gemini, Claude, браузеры, игры и др.) в конфиг
+  `VpnService` добавляется `IncludedApplications = ...` (собственный пакет приложения всегда
+  включён). Стандартный набор сервисов и их Android-пакеты — в `core/ServiceCatalog.kt`;
+  невалидные пакеты отбрасываются, а если выбранных сервисов нет — маршрут не ограничивается.
+- **Действия туннелей.** «Перезапустить туннели», «Сменить точки входа», «Новые ключи» —
+  перезапуск активного туннеля, перенаправление на другие WARP-эндпоинты и генерация новой
+  пары клиентских ключей.
+- **Периодическая проверка туннелей (10 минут).** Если активный маршрут перестаёт нести
+  трафик WARP (например, эндпоинт умер), приложение снимает его из пула и переподключается
+  с новым; проверка пропускается, пока нет интернета. Выключено в настройках.
+- **Экран «Проверка».** Стандартные цели (YouTube, Instagram, Discord, ChatGPT, Gemini, Telegram,
+  Ozon, Speedtest) и произвольный домен/IP (домен, IPv4/IPv6, `host:port`, URL) с проверкой
+  доступности через туннель и напрямую, плюс проверка выхода через
+  `https://1.1.1.1/cdn-cgi/trace` на VPN-сокете. Цветная оценка каждой цели
+  (работает через туннель / доступно напрямую / недоступно).
 
 ## Как это работает
 
@@ -172,6 +189,12 @@ APK появится в `app/build/outputs/apk/release/app-release.apk`. Под�
 - `FeatureTest` — IPv4-only/DNS/MTU рендер конфига, пресеты DNS и чувствительности failover,
   сериализация маршрута с выходом и флагом проверки, пул маршрутов, стартовые WARP-аккаунты,
   нормализация репозитория GitHub, разбор релиза и сравнение версий.
+- `AppRoutingTest` — сервисные пресеты, нормализация id, построение плана маршрутизации
+  (ALL / SELECTED, добавление собственного пакета), фильтр невалидных пакетов,
+  инъекция `IncludedApplications` в конфиг (замена и вставка внутри `[Interface]`).
+- `ProbeCheckTest` — парсинг пользовательских целей (домен, URL, `host:port`, IPv4/IPv6),
+  отклонение мусора (`1.2.3.4.5`, пробелы, порт > 65535, `http://`) и вердикты проверки
+  (туннель только / напрямую только / ни то, ни другое).
 - `WarpLiveTest` — живая проверка: регистрация WARP, генерация конфига, рукопожатие с эндпоинтами
   WARP. По умолчанию пропускается; запуск: `$env:KOLYU4IY_LIVE="1"; .\gradlew.bat :app:testDebugUnitTest --tests "*WarpLiveTest*"`.
 
@@ -194,7 +217,11 @@ app/src/main/java/com/kolyu4iy/vpn/
     warp/WarpApi.kt        клиентский API WARP, WARP+
     warp/StarterAccounts.kt стартовые WARP-аккаунты на случай блокировки API регистрации
     warp/SplitHelloSocketFactory.kt
-    probe/                 HandshakeProbe, WgHandshake, EndpointScanner
+    AppRouting.kt         режим/план маршрутизации и инъекция IncludedApplications в конфиг
+    ServiceCatalog.kt     сервисные пресеты (id + Android-пакеты)
+    probe/                 HandshakeProbe, WgHandshake, EndpointScanner, ConnectivityProbe
+                            (проверка выхода через 1.1.1.1/cdn-cgi/trace, цели и вердикты
+                            Проверки: CheckModels.kt, ConnectivityProbe.kt)
     awg/                   Obfuscation (режимы масок), Awg2Warp, Cps, QuicMask, Masks, WarpConfig
     crypto/                Blake2s, ChaChaPoly (для проверки рукопожатия)
   ui/                      Compose-экран, компоненты (PowerButton и др.), шторки, тема

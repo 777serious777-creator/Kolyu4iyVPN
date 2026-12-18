@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,10 +47,12 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kolyu4iy.vpn.BuildConfig
 import com.kolyu4iy.vpn.MainViewModel
+import com.kolyu4iy.vpn.core.AppRoutingMode
 import com.kolyu4iy.vpn.core.AppSettings
 import com.kolyu4iy.vpn.core.DnsPreset
 import com.kolyu4iy.vpn.core.FailoverSensitivity
 import com.kolyu4iy.vpn.core.RememberedRoute
+import com.kolyu4iy.vpn.core.ServiceCatalog
 import com.kolyu4iy.vpn.core.VpnStatus
 import com.kolyu4iy.vpn.core.update.UpdateInfo
 import com.kolyu4iy.vpn.core.update.UpdateState
@@ -83,6 +86,7 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
     val awgVersion by vm.awgVersion.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val routePool by vm.routePool.collectAsStateWithLifecycle()
+    val routingPlan by vm.routingPlan.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
 
     var keyInput by rememberSaveable { mutableStateOf("") }
@@ -194,6 +198,67 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
             NoticeBox(
                 "Если Telegram не открывается через WARP: выберите «Только IPv4», MTU 1200 или 1160 и DNS Cloudflare, включите «Избегать Россию» и переподключитесь. Часть операторов блокирует Telegram по IP даже через зарубежный WARP-выход — тогда поможет только собственный сервер (вкладка «Генератор»).",
                 color = Teal,
+            )
+        }
+
+        Spacer(Modifier.height(18.dp))
+        SectionTitle("Маршрутизация")
+        Spacer(Modifier.height(8.dp))
+        GlassCard(modifier = Modifier.fillMaxWidth()) {
+            ChipSelector(
+                label = "Режим маршрутизации",
+                options = listOf(AppRoutingMode.ALL to "Весь интернет", AppRoutingMode.SELECTED to "Только выбранные сервисы"),
+                selected = settings.routingMode,
+                onSelect = vm::setRoutingMode,
+                hint = "Android режет трафик по пакетам приложений, а не по доменам. «Только выбранные сервисы» включает только выбранные сервисы (и само приложение), остальные приложения продолжат через обычный интернет.",
+            )
+            routingPlan.summary.takeIf { it.isNotBlank() }?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    routingPlan.summary,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                    color = if (routingPlan.restrictsApps) Teal else TextMuted,
+                )
+            }
+            if (settings.routingMode == AppRoutingMode.SELECTED) {
+                val context = LocalContext.current
+                val installedIds = remember { ServiceCatalog.installedServiceIds(context.packageManager) }
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    "Выбранные сервисы (✓ — установлен):",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                    color = TextSecondary,
+                )
+                ServiceCatalog.presets.forEach { preset ->
+                    val selected = settings.selectedServices.contains(preset.id)
+                    val installed = preset.id in installedIds
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ChoiceChip(
+                            text = preset.title + (if (installed) " ✓" else ""),
+                            selected = selected,
+                            onClick = {
+                                val next = if (selected) settings.selectedServices - preset.id
+                                else settings.selectedServices + preset.id
+                                vm.setSelectedServices(next)
+                            },
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            if (installed) "установлен" else "не установлен",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                            color = if (installed) Teal else TextMuted,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            ChipSelector(
+                label = "Автопроверка туннелей",
+                options = listOf(true to "Вкл", false to "Выкл"),
+                selected = settings.autoTunnelCheck,
+                onSelect = vm::setAutoTunnelCheck,
+                hint = "Раз в 10 минут проверяет, что активный маршрут WARP по-прежнему несуит трафик, и заменяет мёртвый маршрут новой точкой входа.",
             )
         }
 
