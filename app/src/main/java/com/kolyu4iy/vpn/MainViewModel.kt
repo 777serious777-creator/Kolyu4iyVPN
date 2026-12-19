@@ -312,11 +312,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (manual) message(text, MessageKind.ERROR)
             return
         }
+        val now = System.currentTimeMillis()
+        if (!manual && now - prefs.lastUpdateCheckAt < 6L * 60L * 60L * 1000L) return
+        if (manual && now < prefs.updateRateLimitedUntil) {
+            val mins = ((prefs.updateRateLimitedUntil - now) / 60000L).coerceAtLeast(1)
+            val text = "GitHub ограничил частоту проверок. Попробуйте через $mins мин."
+            _updateState.value = UpdateState.Failed(text)
+            message(text, MessageKind.ERROR)
+            return
+        }
         if (updateJob?.isActive == true) return
         updateJob = viewModelScope.launch {
             _updateState.value = UpdateState.Checking
             val fetched = withContext(Dispatchers.IO) { runCatching { updater.fetchLatest(repo) } }
             fetched.onSuccess { info ->
+                prefs.lastUpdateCheckAt = System.currentTimeMillis()
+                prefs.updateRateLimitedUntil = 0L
                 if (UpdateChecker.isNewer(info.versionName, info.versionCode, BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)) {
                     _updateState.value = UpdateState.Available(info)
                     if (manual) message("Доступно обновление ${info.displayVersion}", MessageKind.SUCCESS)
@@ -327,6 +338,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.onFailure { error ->
                 if (error is CancellationException) throw error
                 val text = UpdateChecker.describeError(error)
+                if (text.contains("ограничил частоту", ignoreCase = true)) {
+                    prefs.updateRateLimitedUntil = System.currentTimeMillis() + 10L * 60L * 1000L
+                }
                 _updateState.value = UpdateState.Failed(text)
                 if (manual) message("Не удалось проверить обновления: $text", MessageKind.ERROR)
             }

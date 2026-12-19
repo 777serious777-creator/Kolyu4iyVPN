@@ -1,8 +1,7 @@
-package com.kolyu4iy.vpn.core.update
+﻿package com.kolyu4iy.vpn.core.update
 
 import android.content.Context
 import com.kolyu4iy.vpn.BuildConfig
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -124,7 +123,7 @@ object UpdateChecker {
         val root = try {
             JSONObject(json)
         } catch (e: Exception) {
-            throw UpdateCheckException("GitHub вернул неожиданный ответ")
+            throw UpdateCheckException("GitHub вернул непонятный ответ")
         }
         val tag = root.optString("tag_name").trim()
         val assetsJson = root.optJSONArray("assets")
@@ -175,6 +174,21 @@ object UpdateChecker {
         )
     }
 
+    fun parseTagFromReleaseUrl(url: String): String? {
+        val clean = url.substringBefore('?').substringBefore('#').trimEnd('/')
+        val marker = "/releases/tag/"
+        val idx = clean.indexOf(marker)
+        if (idx < 0) return null
+        val tag = clean.substring(idx + marker.length).substringBefore('/').trim()
+        return tag.takeIf { it.isNotBlank() }
+    }
+
+    fun parseShaFromReleasePage(html: String): String? =
+        SHA_IN_TEXT.find(html)?.groupValues?.getOrNull(1)?.lowercase()
+
+    fun parseVersionCodeFromReleasePage(html: String): Int? =
+        VERSION_CODE.find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
     private fun parseSha(digest: String?): String? {
         val raw = digest?.trim().orEmpty()
         if (raw.isEmpty()) return null
@@ -182,10 +196,10 @@ object UpdateChecker {
         return hex.takeIf { SHA256.matches(it) }?.lowercase()
     }
 
-    fun describeError(error: Throwable, fallback: String = "Нет связи с GitHub"): String = when (error) {
+    fun describeError(error: Throwable, fallback: String = "Не удалось связаться с GitHub"): String = when (error) {
         is UpdateCheckException -> error.message ?: fallback
-        is java.net.UnknownHostException -> "Нет соединения с GitHub. Проверьте интернет."
-        is java.net.SocketTimeoutException -> "GitHub не ответил вовремя. Попробуйте ещё раз."
+        is java.net.UnknownHostException -> "Нет доступа к GitHub. Проверьте интернет."
+        is java.net.SocketTimeoutException -> "GitHub не ответил вовремя. Попробуйте позже."
         is IOException -> error.message?.takeIf { it.isNotBlank() } ?: fallback
         else -> error.message?.takeIf { it.isNotBlank() } ?: fallback
     }
@@ -206,37 +220,76 @@ class GitHubUpdater(context: Context) {
         .build()
 
     fun fetchLatest(repo: String): UpdateInfo {
+        val apiError = try {
+            return fetchLatestViaApi(repo)
+        } catch (e: UpdateCheckException) {
+            e
+        } catch (e: IOException) {
+            UpdateCheckException(UpdateChecker.describeError(e))
+        }
+        // Fallback for API rate limits / temporary API errors: use the public releases page redirect.
+        return runCatching { fetchLatestViaWeb(repo) }.getOrElse { throw apiError }
+    }
+
+    private fun fetchLatestViaApi(repo: String): UpdateInfo {
         val request = Request.Builder()
             .url("https://api.github.com/repos/$repo/releases/latest")
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "Kolyu4iyVPN/${BuildConfig.VERSION_NAME}")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .build()
-        try {
-            apiClient.newCall(request).execute().use { response ->
-                val text = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    val apiMessage = runCatching { JSONObject(text).optString("message") }.getOrNull()
-                        ?.takeIf { it.isNotBlank() }
-                    throw UpdateCheckException(
-                        when (response.code) {
-                            404 -> "Релизы не найдены. Проверьте, что репозиторий «$repo» существует и в нём опубликован релиз."
-                            401 -> "Репозиторий «$repo» недоступен без авторизации."
-                            403 -> if (apiMessage?.contains("rate limit", ignoreCase = true) == true) {
-                                "GitHub ограничил частоту проверок. Попробуйте позже."
-                            } else {
-                                "Доступ к репозиторию «$repo» запрещён (HTTP 403)."
-                            }
-                            else -> "GitHub ответил HTTP ${response.code}${apiMessage?.let { ": $it" }.orEmpty()}"
+        apiClient.newCall(request).execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val apiMessage = runCatching { JSONObject(text).optString("message") }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                throw UpdateCheckException(
+                    when (response.code) {
+                        404 -> "Релизы не найдены. Проверьте, что репозиторий «$repo» существует и в нём опубликован релиз."
+                        401 -> "Репозиторий «$repo» недоступен без авторизации."
+                        403, 429 -> if (apiMessage?.contains("rate limit", ignoreCase = true) == true || response.code == 429) {
+                            "GitHub ограничил частоту проверок. Попробуйте позже или используйте кнопку ещё раз чуть позже."
+                        } else {
+                            "Доступ к репозиторию «$repo» запрещён (HTTP ${response.code})."
                         }
-                    )
-                }
-                return UpdateChecker.parseRelease(repo, text)
+                        else -> "GitHub ответил HTTP ${response.code}${apiMessage?.let { ": $it" }.orEmpty()}"
+                    }
+                )
             }
-        } catch (e: UpdateCheckException) {
-            throw e
-        } catch (e: IOException) {
-            throw UpdateCheckException(UpdateChecker.describeError(e))
+            return UpdateChecker.parseRelease(repo, text)
+        }
+    }
+
+    private fun fetchLatestViaWeb(repo: String): UpdateInfo {
+        val request = Request.Builder()
+            .url("https://github.com/$repo/releases/latest")
+            .header("User-Agent", "Kolyu4iyVPN/${BuildConfig.VERSION_NAME}")
+            .build()
+        apiClient.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw UpdateCheckException("Не удалось открыть страницу релизов GitHub (HTTP ${response.code})")
+            }
+            val finalUrl = response.request.url.toString()
+            val tag = UpdateChecker.parseTagFromReleaseUrl(finalUrl)
+                ?: throw UpdateCheckException("Не удалось определить последний релиз на GitHub")
+            val versionName = tag.removePrefix("v").removePrefix("V")
+            val apkName = "Kolyu4iyVPN-$tag.apk"
+            val apkUrl = "https://github.com/$repo/releases/download/$tag/$apkName"
+            val sha256 = UpdateChecker.parseShaFromReleasePage(body)
+            val versionCode = UpdateChecker.parseVersionCodeFromReleasePage(body)
+            return UpdateInfo(
+                repo = repo,
+                tagName = tag,
+                versionName = versionName,
+                versionCode = versionCode,
+                apkName = apkName,
+                apkUrl = apkUrl,
+                sha256 = sha256,
+                sizeBytes = 0L,
+                releaseNotes = "",
+                htmlUrl = "https://github.com/$repo/releases/tag/$tag",
+            )
         }
     }
 

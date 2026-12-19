@@ -230,6 +230,14 @@ class AppPreferences(context: Context) {
         get() = settings.updateRepo
         set(value) { prefs.edit().putString(KEY_UPDATE_REPO, value.trim()).apply() }
 
+    var lastUpdateCheckAt: Long
+        get() = prefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L)
+        set(value) { prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_AT, value).apply() }
+
+    var updateRateLimitedUntil: Long
+        get() = prefs.getLong(KEY_UPDATE_RATE_LIMITED_UNTIL, 0L)
+        set(value) { prefs.edit().putLong(KEY_UPDATE_RATE_LIMITED_UNTIL, value).apply() }
+
     var routingMode: AppRoutingMode
         get() = settings.routingMode
         set(value) { prefs.edit().putString(KEY_ROUTING_MODE, value.id).apply() }
@@ -351,6 +359,8 @@ class AppPreferences(context: Context) {
         private const val KEY_POOL_SIZE = "setting_pool_size"
         private const val KEY_AUTO_UPDATE_CHECK = "setting_auto_update_check"
         private const val KEY_UPDATE_REPO = "setting_update_repo"
+        private const val KEY_LAST_UPDATE_CHECK_AT = "update_last_check_at"
+        private const val KEY_UPDATE_RATE_LIMITED_UNTIL = "update_rate_limited_until"
         private const val KEY_ROUTING_MODE = "setting_routing_mode"
         private const val KEY_SELECTED_SERVICES = "setting_selected_services"
         private const val KEY_AUTO_TUNNEL_CHECK = "setting_auto_tunnel_check"
