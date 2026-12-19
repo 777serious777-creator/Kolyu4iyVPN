@@ -211,19 +211,41 @@ class VpnController(
         connectJob = scope.launch {
             _status.value = VpnStatus.Disconnecting
             bringDownInternal()
-            _status.value = VpnStatus.Preparing("Готовим WARP-аккаунт…")
-            try {
-                generateWarpAndConnectInternal(maskMode, sni)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                Log.w(TAG, "WARP generation failed", e)
-                bringDownInternal()
-                fail(friendlyError(e))
+            val modes = linkedSetOf(maskMode)
+            // Automatic fallbacks: keep searching across modes instead of stopping on first failure.
+            when (maskMode) {
+                MaskMode.AUTO -> { modes += MaskMode.AWG2; modes += MaskMode.QUIC; modes += MaskMode.STUN }
+                MaskMode.AWG2 -> { modes += MaskMode.AUTO; modes += MaskMode.QUIC }
+                MaskMode.QUIC -> { modes += MaskMode.AUTO; modes += MaskMode.AWG2; modes += MaskMode.STUN }
+                MaskMode.STUN -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
+                MaskMode.DNS -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
+                MaskMode.SIP -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
+                MaskMode.HEAVY -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
             }
+            var last: Throwable? = null
+            for ((idx, mode) in modes.toList().withIndex()) {
+                val job = coroutineContext[Job]
+                if (job?.isActive == false) return@launch
+                try {
+                    if (idx > 0) {
+                        _status.value = VpnStatus.Preparing("Предыдущая попытка не сработала. Пробую другой режим: {mode.title}…")
+                        bringDownInternal()
+                    } else {
+                        _status.value = VpnStatus.Preparing("Готовим WARP-аккаунт…")
+                    }
+                    generateWarpAndConnectInternal(mode, sni)
+                    return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    last = e
+                    Log.w(TAG, "WARP attempt failed mode={mode.id}", e)
+                    bringDownInternal()
+                }
+            }
+            fail(friendlyError(last ?: IllegalStateException("Не удалось подключиться к WARP")))
         }
     }
-
     /** Connects a profile generated for a user's own server. Same path as any saved profile. */
     fun connectCustom(profile: Profile) = connect(profile)
 
