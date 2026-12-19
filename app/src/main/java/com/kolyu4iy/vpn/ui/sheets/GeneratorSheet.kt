@@ -1,4 +1,4 @@
-﻿package com.kolyu4iy.vpn.ui.sheets
+package com.kolyu4iy.vpn.ui.sheets
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -189,7 +189,6 @@ private fun WarpTab(vm: MainViewModel, onClose: () -> Unit) {
             vm.generateWarpAndConnect(mode, sni.trim().ifEmpty { null })
         },
     )
-    Spacer(Modifier.height(10.dp))
     Spacer(Modifier.height(10.dp))
     androidx.compose.material3.OutlinedButton(
         onClick = {
