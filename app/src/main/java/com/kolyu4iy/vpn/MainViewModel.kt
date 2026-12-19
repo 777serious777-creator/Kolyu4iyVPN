@@ -242,6 +242,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSettings()
     }
 
+    fun setWarpMaskMode(mode: com.kolyu4iy.vpn.core.awg.MaskMode) {
+        prefs.warpMaskMode = mode
+        refreshSettings()
+        message("Режим маскировки: ${mode.title}")
+    }
+
     fun applyTelegramPreset() {
         prefs.mtu = 1200
         prefs.ipv6Enabled = false

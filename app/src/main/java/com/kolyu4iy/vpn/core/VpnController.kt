@@ -177,7 +177,7 @@ class VpnController(
                     profile.id, profile.name,
                 )
                 try {
-                    generateWarpAndConnectInternal(MaskMode.AUTO, sni = null)
+                    generateWarpAndConnectInternal(prefs.warpMaskMode, sni = null)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {

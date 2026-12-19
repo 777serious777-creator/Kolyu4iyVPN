@@ -106,7 +106,8 @@ enum class DnsPreset(val id: String, val title: String, val servers: List<String
     CLOUDFLARE("cloudflare", "Cloudflare", listOf("1.1.1.1", "1.0.0.1")),
     GOOGLE("google", "Google", listOf("8.8.8.8", "8.8.4.4")),
     QUAD9("quad9", "Quad9", listOf("9.9.9.9", "149.112.112.112")),
-    ADGUARD("adguard", "AdGuard", listOf("94.140.14.14", "94.140.15.15"));
+    ADGUARD("adguard", "AdGuard", listOf("94.140.14.14", "94.140.15.15")),
+    OPENDNS("opendns", "OpenDNS", listOf("208.67.222.222", "208.67.220.220"));
 
     companion object {
         fun fromId(id: String?): DnsPreset = entries.firstOrNull { it.id == id } ?: CLOUDFLARE
@@ -149,6 +150,8 @@ data class AppSettings(
     val selectedServices: Set<String> = ServiceCatalog.DEFAULT_SERVICE_IDS,
     /** Periodically verify that WARP still carries traffic and fail over if it does not. */
     val autoTunnelCheck: Boolean = true,
+    /** Mask/obfuscation mode for WARP connections. */
+    val warpMaskMode: MaskMode = MaskMode.AUTO,
 ) {
     /** Fixed MTU in bytes, or null when the automatic ladder is selected. */
     val fixedMtu: Int? get() = mtu.takeIf { it > 0 }
@@ -182,6 +185,7 @@ class AppPreferences(context: Context) {
             routingMode = AppRoutingMode.fromId(prefs.getString(KEY_ROUTING_MODE, null)),
             selectedServices = selectedServices,
             autoTunnelCheck = prefs.getBoolean(KEY_AUTO_TUNNEL_CHECK, true),
+            warpMaskMode = MaskMode.fromId(prefs.getString(KEY_WARP_MASK_MODE, null)),
         )
 
     var mtu: Int
@@ -244,6 +248,10 @@ class AppPreferences(context: Context) {
     var autoTunnelCheck: Boolean
         get() = settings.autoTunnelCheck
         set(value) { prefs.edit().putBoolean(KEY_AUTO_TUNNEL_CHECK, value).apply() }
+
+    var warpMaskMode: MaskMode
+        get() = settings.warpMaskMode
+        set(value) { prefs.edit().putString(KEY_WARP_MASK_MODE, value.id).apply() }
 
     var warpAccount: WarpAccount?
         get() = prefs.getString(KEY_ACCOUNT, null)?.let { runCatching { WarpAccount.fromJson(it) }.getOrNull() }
@@ -346,5 +354,6 @@ class AppPreferences(context: Context) {
         private const val KEY_ROUTING_MODE = "setting_routing_mode"
         private const val KEY_SELECTED_SERVICES = "setting_selected_services"
         private const val KEY_AUTO_TUNNEL_CHECK = "setting_auto_tunnel_check"
+        private const val KEY_WARP_MASK_MODE = "setting_warp_mask_mode"
     }
 }

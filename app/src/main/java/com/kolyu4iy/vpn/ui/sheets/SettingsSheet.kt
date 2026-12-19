@@ -52,6 +52,7 @@ import com.kolyu4iy.vpn.core.AppSettings
 import com.kolyu4iy.vpn.core.DnsPreset
 import com.kolyu4iy.vpn.core.FailoverSensitivity
 import com.kolyu4iy.vpn.core.RememberedRoute
+import com.kolyu4iy.vpn.core.awg.MaskMode
 import com.kolyu4iy.vpn.core.ServiceCatalog
 import com.kolyu4iy.vpn.core.VpnStatus
 import com.kolyu4iy.vpn.core.update.UpdateInfo
@@ -165,6 +166,13 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
                 selected = settings.dns,
                 onSelect = vm::setDns,
                 hint = "DNS-серверы, которые Android использует внутри VPN-туннеля.",
+            )
+            ChipSelector(
+                label = "Маскировка WARP (AmneziaWG)",
+                options = MaskMode.entries.map { it to it.title },
+                selected = settings.warpMaskMode,
+                onSelect = vm::setWarpMaskMode,
+                hint = "«Авто» перебирает режимы (AWG 2.0 → QUIC → STUN → тяжёлая). Если WARP плохо подключается, попробуйте зафиксировать AWG 2.0 или QUIC.",
             )
             ChipSelector(
                 label = "Выход WARP",
