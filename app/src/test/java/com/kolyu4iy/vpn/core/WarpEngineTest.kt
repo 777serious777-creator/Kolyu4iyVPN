@@ -73,8 +73,9 @@ class WarpEngineTest {
         assertTrue(steer.endpointsPerBatch > standard.maxOf { it.endpointsPerBatch })
         assertTrue(steer.batchesPerMode > standard.maxOf { it.batchesPerMode })
         assertTrue(steer.maxRoutesPerMode > standard.maxOf { it.maxRoutesPerMode })
-        assertEquals(2, steer.traceConfirmations)
-        assertTrue(standard.all { it.traceConfirmations == 1 })
+        assertEquals(3, steer.traceConfirmations)
+        assertTrue(standard.all { it.traceConfirmations == 2 })
+        assertTrue(AppSettings().verifiedOnlyRoutes)
         assertTrue(steer.repairPool && steer.preferCoreEdges && steer.useExpandedCatalog)
         assertTrue(standard.none { it.repairPool || it.preferCoreEdges || it.useExpandedCatalog })
     }
@@ -220,6 +221,51 @@ class WarpEngineTest {
                 nowMs = now,
                 maxAgeMs = maxAge,
             ).map { it.endpoint },
+        )
+    }
+
+    @Test
+    fun strictVerifiedOnlyPolicyNeverUsesHandshakeOnlyRoutes() {
+        val now = 1_000_000_000L
+        val maxAge = 10_000L
+        fun route(endpoint: String, verified: Boolean) = RememberedRoute(
+            endpoint = endpoint,
+            maskId = "quic",
+            jc = 4,
+            jmin = 40,
+            jmax = 60,
+            i1Hex = null,
+            sni = null,
+            pingMs = 30,
+            savedAt = now - 100,
+            verified = verified,
+        )
+
+        val unverified = route("162.159.192.1:2408", verified = false)
+        val verified = route("162.159.192.2:2408", verified = true)
+        val pool = listOf(unverified, verified)
+
+        // Strict repair and selection keep only routes that really carried WARP traffic.
+        assertEquals(
+            listOf("162.159.192.2:2408"),
+            RoutePool.repair(pool, WarpEngine.STEER, nowMs = now, maxAgeMs = maxAge, limit = 10, verifiedOnly = true)
+                .map { it.endpoint },
+        )
+        assertEquals(
+            listOf("162.159.192.2:2408"),
+            RoutePool.usableFor(pool, WarpEngine.STEER, nowMs = now, maxAgeMs = maxAge, verifiedOnly = true)
+                .map { it.endpoint },
+        )
+        assertEquals(
+            listOf("162.159.192.2:2408"),
+            RoutePool.usableFor(pool, MaskMode.AUTO, nowMs = now, maxAgeMs = maxAge, verifiedOnly = true)
+                .map { it.endpoint },
+        )
+        // With the setting off the legacy unverified backup remains usable.
+        assertEquals(
+            listOf("162.159.192.1:2408", "162.159.192.2:2408"),
+            RoutePool.usableFor(pool, WarpEngine.STEER, nowMs = now, maxAgeMs = maxAge, verifiedOnly = false)
+                .map { it.endpoint },
         )
     }
 

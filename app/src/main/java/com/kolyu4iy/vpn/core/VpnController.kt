@@ -119,7 +119,9 @@ class VpnController(
     private val _warpPlus = MutableStateFlow(prefs.warpAccountType != "free")
     val warpPlus: StateFlow<Boolean> = _warpPlus.asStateFlow()
 
-    private val _routePool = MutableStateFlow(freshPool(prefs.routePool))
+    private val _routePool = MutableStateFlow(
+        freshPool(prefs.routePool).filter { !prefs.settings.verifiedOnlyRoutes || it.verified },
+    )
     /** Active route first, then backup routes kept for automatic failover. */
     val routePool: StateFlow<List<RememberedRoute>> = _routePool.asStateFlow()
 
@@ -363,13 +365,17 @@ class VpnController(
         return probe.run(customTarget = customTarget, customOnly = false, onProgress = { })
     }
 
-    /** Prunes expired routes and enforces the configured pool size. */
+    /**
+     * Prunes expired routes, enforces the configured pool size and, in the strict
+     * [AppSettings.verifiedOnlyRoutes] mode, drops routes that never carried real WARP traffic.
+     */
     fun trimRoutePool() {
         val limit = prefs.settings.poolSize
+        val strict = prefs.settings.verifiedOnlyRoutes
         val pool = prefs.routePool
-        val fresh = freshPool(pool)
+        val fresh = freshPool(pool).filter { !strict || it.verified }
         val trimmed = fresh.take(limit)
-        if (trimmed.size != pool.size) updatePool(trimmed)
+        if (trimmed != pool) updatePool(trimmed)
     }
 
     fun applyWarpPlusKey(key: String, onResult: (Result<String>) -> Unit) {
@@ -539,15 +545,18 @@ class VpnController(
         }
 
         // Fast path: routes that already passed verification, active first, then backups.
-        // Steer repairs the pool first (expired, stale unverified and duplicate entries).
+        // Steer repairs the pool first; the strict verified-only policy repairs it for every
+        // engine and drops every route that never carried real WARP traffic.
         // Russian-exit routes (known from an earlier check) go last when avoiding RU is enabled.
-        val usablePool = if (engine.repairPool) {
+        val strict = settings.verifiedOnlyRoutes
+        val usablePool = if (engine.repairPool || strict) {
             val stored = prefs.routePool
             val repaired = RoutePool.repair(
                 pool = stored,
                 engine = engine,
                 maxAgeMs = REMEMBERED_MAX_AGE_MS,
                 limit = settings.poolSize,
+                verifiedOnly = strict,
             )
             if (repaired != stored) updatePool(repaired)
             repaired
@@ -559,6 +568,7 @@ class VpnController(
             engine = engine,
             excludeEndpoints = setOfNotNull(excludeEndpoint),
             maxAgeMs = REMEMBERED_MAX_AGE_MS,
+            verifiedOnly = strict,
         ).let { list ->
             if (settings.avoidRuExit) list.sortedWith(compareBy({ it.isRuExit }, { !it.verified }))
             else list.sortedBy { !it.verified }
@@ -673,19 +683,22 @@ class VpnController(
             }
         }
 
-        // Nothing carried traffic. Restore the first route that at least completed the handshake
-        // when it still comes up, and let the UI say plainly that traffic is not confirmed.
-        for (route in handshakeOnly.take(MAX_SETTLE_ATTEMPTS)) {
-            coroutineContext.ensureActive()
-            val profile = buildWarpProfile(account, route)
-            stage("Трафик не подтверждён · пробуем удержать ${route.endpoint}…", profile)
-            val outcome = attemptBringUp(profile, checkTraffic = false, keepServiceOnFailure = true)
-            if (outcome is BringUp.Connected) {
-                store.add(profile, makeActive = true)
-                return
+        // Nothing carried traffic. With strict verified-only servers the handshake-only routes are
+        // not used at all; otherwise restore the first one that completed the handshake and let
+        // the UI say plainly that traffic is not confirmed.
+        if (!strict) {
+            for (route in handshakeOnly.take(MAX_SETTLE_ATTEMPTS)) {
+                coroutineContext.ensureActive()
+                val profile = buildWarpProfile(account, route)
+                stage("Трафик не подтверждён · пробуем удержать ${route.endpoint}…", profile)
+                val outcome = attemptBringUp(profile, checkTraffic = false, keepServiceOnFailure = true)
+                if (outcome is BringUp.Connected) {
+                    store.add(profile, makeActive = true)
+                    return
+                }
             }
         }
-        throw IllegalStateException(warpFailureMessage(sawHandshake, lastFailure))
+        throw IllegalStateException(warpFailureMessage(sawHandshake, lastFailure, strict))
     }
 
     /**
@@ -820,9 +833,9 @@ class VpnController(
     }
 
     /**
-     * Adds other live edges from the batch that just succeeded as backups (handshake-verified,
-     * so they stay visible as "по рукопожатию" until a real connection through them passes the
-     * traffic check). One backup per address family is preferred for diversity.
+     * Adds other live edges from the batch that just succeeded as unverified backups ("по
+     * рукопожатию") for builds where the strict verified-only policy is turned off. In strict
+     * mode nothing is stored until it has actually carried WARP traffic.
      */
     private fun addBackupCandidates(
         hits: List<EndpointScanner.Hit>,
@@ -830,6 +843,7 @@ class VpnController(
         excludeEndpoint: String?,
         engine: WarpEngine,
     ) {
+        if (prefs.settings.verifiedOnlyRoutes) return
         val limit = prefs.settings.poolSize
         val current = freshPool(prefs.routePool)
         val needed = limit - current.size
@@ -879,7 +893,8 @@ class VpnController(
     }
 
     private fun updatePool(pool: List<RememberedRoute>) {
-        val fresh = freshPool(pool)
+        val strict = prefs.settings.verifiedOnlyRoutes
+        val fresh = freshPool(pool).filter { !strict || it.verified }
         prefs.routePool = fresh
         _routePool.value = fresh
     }
@@ -942,7 +957,19 @@ class VpnController(
             )
             exit = probeWarpTraffic(confirmations)
             coroutineContext.ensureActive()
-            if (exit == null) {
+            if (exit != null) {
+                // Stability soak: a server that drops right after the first trace is not
+                // "working", so wait briefly and require one more live trace before reporting
+                // the session as protected and saving the route into the pool.
+                delay(STABILITY_GAP_MS)
+                val recheck = probeWarpTraffic(1)
+                if (recheck == null) {
+                    Log.i(TAG, "Traffic through ${profile.endpoint} dropped during stability window")
+                    bringDownInternal(stopService = !keepServiceOnFailure)
+                    return BringUp.HandshakeOnly
+                }
+                exit = recheck
+            } else {
                 Log.i(TAG, "Handshake with ${profile.endpoint} succeeded but no WARP traffic flowed")
                 bringDownInternal(stopService = !keepServiceOnFailure)
                 return BringUp.HandshakeOnly
@@ -1368,7 +1395,8 @@ class VpnController(
         private const val TRACE_RETRY_MS = 1_000L
         private const val FAST_FAILURE_MS = 2_000L
         private const val VPN_NETWORK_WAIT_MS = 4_000L
-        private const val CONFIRM_GAP_MS = 350L
+        private const val CONFIRM_GAP_MS = 800L
+        private const val STABILITY_GAP_MS = 1_500L
 
         private const val ESTABLISH_TRIES = 5
         private const val ESTABLISH_RETRY_MS = 400L

@@ -156,6 +156,11 @@ data class AppSettings(
     val selectedServices: Set<String> = ServiceCatalog.DEFAULT_SERVICE_IDS,
     /** Periodically verify that WARP still carries traffic and fail over if it does not. */
     val autoTunnelCheck: Boolean = true,
+    /**
+     * Strict server policy: only routes that really carried WARP traffic are kept in the pool
+     * and used; handshake-only routes are discarded instead of being kept as amber fallbacks.
+     */
+    val verifiedOnlyRoutes: Boolean = true,
     /** WARP engine: screening strategy and its mask fallback ladder. */
     val warpEngine: WarpEngine = WarpEngine.STEER,
 ) {
@@ -194,6 +199,7 @@ class AppPreferences(context: Context) {
             routingMode = AppRoutingMode.fromId(prefs.getString(KEY_ROUTING_MODE, null)),
             selectedServices = selectedServices,
             autoTunnelCheck = prefs.getBoolean(KEY_AUTO_TUNNEL_CHECK, true),
+            verifiedOnlyRoutes = prefs.getBoolean(KEY_VERIFIED_ONLY, true),
             warpEngine = readWarpEngine(),
         )
 
@@ -273,6 +279,10 @@ class AppPreferences(context: Context) {
     var autoTunnelCheck: Boolean
         get() = settings.autoTunnelCheck
         set(value) { prefs.edit { putBoolean(KEY_AUTO_TUNNEL_CHECK, value) } }
+
+    var verifiedOnlyRoutes: Boolean
+        get() = settings.verifiedOnlyRoutes
+        set(value) { prefs.edit { putBoolean(KEY_VERIFIED_ONLY, value) } }
 
     /** WARP engine selection, persisted together with the legacy mask key for downgrade safety. */
     var warpEngine: WarpEngine
@@ -395,6 +405,7 @@ class AppPreferences(context: Context) {
         private const val KEY_ROUTING_MODE = "setting_routing_mode"
         private const val KEY_SELECTED_SERVICES = "setting_selected_services"
         private const val KEY_AUTO_TUNNEL_CHECK = "setting_auto_tunnel_check"
+        private const val KEY_VERIFIED_ONLY = "setting_verified_only_routes"
         private const val KEY_WARP_MASK_MODE = "setting_warp_mask_mode"
         private const val KEY_WARP_ENGINE = "setting_warp_engine"
     }

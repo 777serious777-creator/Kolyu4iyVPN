@@ -131,6 +131,11 @@ class WarpFlowTest {
         assertTrue(noHits.contains("Не удалось найти доступный сервер WARP"))
         val last = warpFailureMessage(sawHandshake = false, lastFailure = "Сервер 1.2.3.4:500 не ответил.")
         assertTrue(last.startsWith("Сервер 1.2.3.4:500 не ответил."))
+        val strict = warpFailureMessage(sawHandshake = true, lastFailure = null, verifiedOnly = true)
+        assertTrue(strict.contains("Строгий режим"))
+        assertTrue(strict.contains("не использует непроверенные"))
+        val relaxed = warpFailureMessage(sawHandshake = true, lastFailure = null, verifiedOnly = false)
+        assertTrue(relaxed.contains("трафик через туннель не идёт"))
     }
 
     // ---------------------------------------------------------------- stall detector

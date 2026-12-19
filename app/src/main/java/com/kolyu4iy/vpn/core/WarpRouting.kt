@@ -27,8 +27,19 @@ internal fun orderWarpCandidates(
         )
         .toList()
 
-/** Final message when no WARP route passed the traffic check. */
-internal fun warpFailureMessage(sawHandshake: Boolean, lastFailure: String?): String = when {
+/**
+ * Final message when no WARP route passed the traffic check. In [verifiedOnly] mode
+ * handshake-only routes are not used at all, so the message says that plainly.
+ */
+internal fun warpFailureMessage(
+    sawHandshake: Boolean,
+    lastFailure: String?,
+    verifiedOnly: Boolean = false,
+): String = when {
+    sawHandshake && verifiedOnly ->
+        "Рукопожатие с WARP проходит, но ни один сервер не пропустил трафик через туннель. " +
+            "Строгий режим не использует непроверенные серверы: попробуйте другой движок, другую маскировку, " +
+            "другую сеть (Wi-Fi / мобильный интернет) или свой конфиг."
     sawHandshake ->
         "Рукопожатие с WARP проходит, но трафик через туннель не идёт: сеть, похоже, блокирует передачу данных. " +
             "Попробуйте другую маскировку, переключитесь на другую сеть (Wi-Fi / мобильный интернет) или импортируйте свой конфиг."

@@ -30,7 +30,7 @@ enum class WarpEngine(
         id = "steer",
         title = "Steer",
         shortTitle = "STEER",
-        summary = "Стратегия Steer для WARP: расширенный пул точек входа Cloudflare, порты 2408/500/1701/4500, выбор по RTT, двойная проверка трафика (warp=on), лечение пула и обход российских выходов. Лестница: AWG 2.0 → QUIC → STUN → WireGuard → HEAVY.",
+        summary = "Стратегия Steer для WARP: расширенный пул точек входа Cloudflare, порты 2408/500/1701/4500, выбор по RTT, тройная проверка трафика (warp=on) с паузой на стабильность, лечение пула и обход российских выходов. Лестница: AWG 2.0 → QUIC → STUN → WireGuard → HEAVY.",
         primaryMask = MaskMode.AUTO,
         maskLadder = listOf(MaskMode.AWG2, MaskMode.QUIC, MaskMode.STUN, MaskMode.PLAIN, MaskMode.HEAVY),
         steerStrategy = true,
@@ -128,7 +128,7 @@ enum class WarpEngine(
     val maxRoutesPerMode: Int get() = if (steerStrategy) STEER_MAX_ROUTES_PER_MODE else STANDARD_MAX_ROUTES_PER_MODE
 
     /** Consecutive successful trace checks required before a WARP session counts as verified. */
-    val traceConfirmations: Int get() = if (steerStrategy) 2 else 1
+    val traceConfirmations: Int get() = if (steerStrategy) STEER_TRACE_CONFIRMATIONS else STANDARD_TRACE_CONFIRMATIONS
 
     /** Steer drops stale unverified entries and duplicate routes before using the pool. */
     val repairPool: Boolean get() = steerStrategy
@@ -152,6 +152,8 @@ enum class WarpEngine(
         const val STEER_BATCHES_PER_MODE = 4
         const val STANDARD_MAX_ROUTES_PER_MODE = 5
         const val STEER_MAX_ROUTES_PER_MODE = 6
+        const val STANDARD_TRACE_CONFIRMATIONS = 2
+        const val STEER_TRACE_CONFIRMATIONS = 3
 
         /** Unknown or empty ids fall back to the default Steer engine. */
         fun fromId(id: String?): WarpEngine =

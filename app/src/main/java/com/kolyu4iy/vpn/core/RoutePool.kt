@@ -70,9 +70,11 @@ object RoutePool {
         excludeEndpoints: Set<String> = emptySet(),
         nowMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long,
+        verifiedOnly: Boolean = false,
     ): List<RememberedRoute> = pool.filter { route ->
         route.endpoint !in excludeEndpoints &&
             nowMs - route.savedAt < maxAgeMs &&
+            (!verifiedOnly || route.verified) &&
             (maskMode == MaskMode.AUTO || route.maskId == maskMode.id)
     }
 
@@ -86,9 +88,11 @@ object RoutePool {
         excludeEndpoints: Set<String> = emptySet(),
         nowMs: Long = System.currentTimeMillis(),
         maxAgeMs: Long,
+        verifiedOnly: Boolean = false,
     ): List<RememberedRoute> = pool.filter { route ->
         route.endpoint !in excludeEndpoints &&
             nowMs - route.savedAt < maxAgeMs &&
+            (!verifiedOnly || route.verified) &&
             engine.acceptsMaskId(route.maskId)
     }
 
@@ -104,6 +108,7 @@ object RoutePool {
         maxAgeMs: Long,
         limit: Int,
         unverifiedMaxAgeMs: Long = UNVERIFIED_MAX_AGE_MS,
+        verifiedOnly: Boolean = false,
     ): List<RememberedRoute> {
         val seen = HashSet<String>()
         val result = ArrayList<RememberedRoute>(minOf(pool.size, limit.coerceAtLeast(1)))
@@ -113,6 +118,7 @@ object RoutePool {
             if (!isValidEndpoint(route.endpoint)) continue
             val age = nowMs - route.savedAt
             if (age >= maxAgeMs) continue
+            if (verifiedOnly && !route.verified) continue
             if (!route.verified && age >= unverifiedMaxAgeMs) continue
             if (!engine.acceptsMaskId(route.maskId)) continue
             if (!seen.add(keyOf(route))) continue

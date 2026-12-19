@@ -197,6 +197,13 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
                 hint = "Если проверенный трафик перестал идти, приложение само перейдёт на резервный маршрут или подберёт новый сервер.",
             )
             ChipSelector(
+                label = "Только проверенные серверы",
+                options = listOf(true to "Вкл", false to "Выкл"),
+                selected = settings.verifiedOnlyRoutes,
+                onSelect = vm::setVerifiedOnlyRoutes,
+                hint = "Вкл (рекомендуется): в пул попадают и используются только серверы, которые реально пропустили трафик WARP (warp=on), с паузой на стабильность. Серверы «по рукопожатию» удаляются и не показываются как рабочие. Выкл — разрешает янтарный резерв без проверки трафика.",
+            )
+            ChipSelector(
                 label = "Реакция на обрыв",
                 options = FailoverSensitivity.entries.map { it to it.title },
                 selected = settings.failoverSensitivity,
@@ -304,7 +311,11 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        "«Трафик проверен» — маршрут реально пропускал трафик; «по рукопожатию» — ответил на пробу и ждёт проверки при переключении.",
+                        if (settings.verifiedOnlyRoutes) {
+                            "Строгий режим: в пуле только маршруты, которые реально пропускали трафик WARP (warp=on). Серверы без подтверждения не используются и удаляются при сбое."
+                        } else {
+                            "«Трафик проверен» — маршрут реально пропускал трафик; «по рукопожатию» — ответил на пробу и ждёт проверки при переключении."
+                        },
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
                         color = TextSecondary,
                     )

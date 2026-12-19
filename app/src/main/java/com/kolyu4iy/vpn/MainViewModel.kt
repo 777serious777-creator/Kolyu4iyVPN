@@ -256,6 +256,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSettings()
     }
 
+    /** Strict server policy: drop unverified routes immediately when it is switched on. */
+    fun setVerifiedOnlyRoutes(enabled: Boolean) {
+        prefs.verifiedOnlyRoutes = enabled
+        controller.trimRoutePool()
+        refreshSettings()
+        message(
+            if (enabled) "Только проверенные серверы: неподтверждённые маршруты удалены"
+            else "Разрешены серверы без подтверждения трафика",
+        )
+    }
+
     fun setWarpEngine(engine: WarpEngine) {
         prefs.warpEngine = engine
         refreshSettings()
