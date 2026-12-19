@@ -13,11 +13,13 @@ internal fun orderWarpCandidates(
     hits: List<EndpointScanner.Hit>,
     failedFamilies: Set<String> = emptySet(),
     excludeEndpoint: String? = null,
+    preferCoreEdges: Boolean = false,
 ): List<EndpointScanner.Hit> =
     hits.asSequence()
         .filter { it.endpoint != excludeEndpoint }
         .sortedWith(
             compareBy<EndpointScanner.Hit>(
+                { preferCoreEdges && !WarpEndpoints.isCoreEdge(it.endpoint) },
                 { WarpEndpoints.familyOf(it.endpoint) == WarpEndpoints.V6_FAMILY },
                 { WarpEndpoints.familyOf(it.endpoint) in failedFamilies },
                 { it.rttMs },

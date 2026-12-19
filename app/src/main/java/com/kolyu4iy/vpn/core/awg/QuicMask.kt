@@ -4,6 +4,8 @@
  */
 package com.kolyu4iy.vpn.core.awg
 
+import android.annotation.SuppressLint
+
 import com.kolyu4iy.vpn.core.probe.WarpEndpoints
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
@@ -105,6 +107,9 @@ object QuicMask {
         return Parts(header + ciphertext, randomOffset, TLS_RANDOM_LENGTH)
     }
 
+    // TLS 1.3 header protection is defined as a single AES block (RFC 9001 §5.4.3): ECB is
+    // required by the protocol, and the input is exactly one 16-byte ciphertext sample.
+    @SuppressLint("GetInstance")
     fun headerProtectionMask(hp: ByteArray, sample: ByteArray): ByteArray {
         val ecb = Cipher.getInstance("AES/ECB/NoPadding")
         ecb.init(Cipher.ENCRYPT_MODE, SecretKeySpec(hp, "AES"))

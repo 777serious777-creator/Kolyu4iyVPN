@@ -27,8 +27,8 @@ android {
         applicationId = "com.kolyu4iy.vpn"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "1.0.13"
+        versionCode = 15
+        versionName = "1.0.14"
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
     }
 
@@ -107,5 +107,5 @@ dependencies {
     debugImplementation(libs.compose.ui.tooling)
 
     testImplementation(libs.junit)
-    testImplementation("org.json:json:20240303")
+    testImplementation(libs.json)
 }

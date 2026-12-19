@@ -1,5 +1,6 @@
 package com.kolyu4iy.vpn.tile
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.Intent
 import android.graphics.drawable.Icon
@@ -73,12 +74,14 @@ class Kolyu4iyTileService : TileService() {
             else -> Tile.STATE_INACTIVE
         }
         tile.label = "Kolyu4iyVPN"
-        tile.subtitle = when (status) {
-            is VpnStatus.Connected -> if (status.verified) status.endpoint else "Трафик не идёт"
-            is VpnStatus.Preparing -> "Подключение…"
-            is VpnStatus.Disconnecting -> "Отключение…"
-            is VpnStatus.Failed -> "Ошибка"
-            else -> "Выключено"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = when (status) {
+                is VpnStatus.Connected -> if (status.verified) status.endpoint else "Трафик не идёт"
+                is VpnStatus.Preparing -> "Подключение…"
+                is VpnStatus.Disconnecting -> "Отключение…"
+                is VpnStatus.Failed -> "Ошибка"
+                else -> "Выключено"
+            }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.icon = Icon.createWithResource(this, R.drawable.ic_tile)
@@ -86,6 +89,7 @@ class Kolyu4iyTileService : TileService() {
         tile.updateTile()
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun openApp() {
         val intent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)

@@ -31,9 +31,16 @@ object WarpEndpoints {
         7559, 8319, 8742, 8854, 8886,
     )
 
-    val prefixes = listOf(
-        "162.159.192.", "162.159.195.",
+    /** Core Cloudflare WARP ranges that Steer prefers when ordering probe hits. */
+    val corePrefixes = listOf(
+        "162.159.192.", "162.159.193.", "162.159.195.",
         "188.114.96.", "188.114.97.", "188.114.98.", "188.114.99.",
+    )
+
+    /** Ports Steer weights more heavily because they are commonly open on mobile networks. */
+    val steerPorts = listOf(2408, 500, 1701, 4500)
+
+    val prefixes = corePrefixes + listOf(
         "8.6.112.", "8.34.70.", "8.34.146.", "8.35.211.", "8.39.125.", "8.39.204.",
         "8.39.214.", "8.47.69.",
     )
@@ -53,6 +60,30 @@ object WarpEndpoints {
         "[2606:4700:d1::a29f:c001]:2408",
     )
 
+    /**
+     * Steer's expanded edge catalog: every WARP /24 range and the important ports first, with
+     * extra anycast edges from 162.159.193/195, 188.114.96-99 and 8.x.
+     */
+    val steerWellKnown = (
+        wellKnown + listOf(
+            "162.159.193.1:2408", "162.159.193.1:500", "162.159.193.1:1701", "162.159.193.1:4500",
+            "162.159.192.1:854", "162.159.193.5:1701", "162.159.195.1:4500", "162.159.195.1:1701",
+            "188.114.96.1:500", "188.114.96.1:1701", "188.114.97.1:2408", "188.114.97.1:500",
+            "188.114.98.1:4500", "188.114.98.1:1701", "188.114.99.1:2408", "188.114.99.1:500",
+            "8.34.70.1:2408", "8.34.70.1:500", "8.34.146.1:1701", "8.39.125.1:4500",
+            "8.39.204.1:1701", "8.47.69.1:2408", "8.47.69.1:4500",
+            "[2606:4700:d0::a29f:c003]:2408", "[2606:4700:d1::a29f:c001]:4500",
+        )
+    ).distinct()
+
+    fun priorityFor(steer: Boolean): List<String> = if (steer) steerWellKnown else wellKnown
+
+    /** True when [endpoint] belongs to one of Cloudflare's primary WARP anycast ranges. */
+    fun isCoreEdge(endpoint: String): Boolean = runCatching {
+        val host = hostOf(endpoint)
+        corePrefixes.any { host.startsWith(it) }
+    }.getOrDefault(false)
+
     val quicSni = listOf(
         "yandex.ru", "ya.ru", "vk.com", "ozon.ru", "mail.ru", "rutube.ru",
         "wildberries.ru", "avito.ru", "gosuslugi.ru", "dzen.ru",
@@ -63,14 +94,19 @@ object WarpEndpoints {
     private const val LAST_HOST = 254
 
     /** Builds a varied batch: well-known endpoints first, then random hosts, ports and families. */
-    fun sample(count: Int, random: Random = Random.Default): List<String> {
-        val result = LinkedHashSet<String>(wellKnown)
+    fun sample(count: Int, random: Random = Random.Default, steer: Boolean = false): List<String> {
+        val result = LinkedHashSet<String>(if (steer) steerWellKnown else wellKnown)
         val families = prefixes.shuffled(random)
         var next = 0
         var draws = 0
         while (result.size < count && draws++ < count * 20) {
-            val port = ports.random(random)
-            result += if (v6Prefixes.isNotEmpty() && random.nextInt(5) == 0) {
+            // Steer concentrates on the four popular WARP ports while still sampling alternatives.
+            val port = if (steer && random.nextInt(4) != 0) {
+                steerPorts.random(random)
+            } else {
+                ports.random(random)
+            }
+            result += if (v6Prefixes.isNotEmpty() && random.nextInt(if (steer) 7 else 5) == 0) {
                 val suffix = "%02x".format(random.nextInt(FIRST_HOST, LAST_HOST + 1))
                 "[${v6Prefixes.random(random)}$suffix]:$port"
             } else {

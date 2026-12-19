@@ -28,6 +28,20 @@ Kolyu4iyVPN использует и/или включает следующий �
     генератор QUIC Initial (RFC 9000/9001), DNS/STUN/SIP-маски, рендер wg-quick-конфига;
   - `crypto/Blake2s.kt`, `crypto/ChaChaPoly.kt` — примитивы для проверки рукопожатия.
 
+## Steer (`splify2/steer`) — только идейная основа, код не включён
+
+- Источник: https://github.com/splify2/steer (C-ядро маршрутизации для OpenWrt/Linux, лицензия GPL-3.0;
+  WARP-функциональность вынесена в отдельный плагин `warpbox`).
+- В Kolyu4iyVPN **нет** исходников, бинарников или фрагментов кода Steer/`warpbox`. Нативный
+  C-модуль нельзя встроить в текущую сборку без NDK/CMake и портирования, а готового мобильного
+  `warpbox` нет.
+- `core/engine/WarpEngine.kt`, `core/RoutePool.kt`, `core/probe/EndpointScanner.kt`,
+  `core/VpnController.kt` — самостоятельная Kotlin-реализация поверх официального ядра
+  `libwg-go` (AmneziaWG for Android), вдохновлённая публично описанными идеями Steer: расширенный
+  пул эндпоинтов Cloudflare и портов, выбор по RTT, приоритет опорных подсетей, обслуживание пула
+  маршрутов и повторная проверка трафика. Исходный код Steer не заимствован и не распространяется
+  в составе приложения; упоминание сделано для честной атрибуции идеи.
+
 ## Справочные материалы (формат AmneziaWG 2.0)
 
 - AmneziaWG / `amneziawg-go` (MIT, WireGuard LLC и участники AmneziaWG) — документация и исходники

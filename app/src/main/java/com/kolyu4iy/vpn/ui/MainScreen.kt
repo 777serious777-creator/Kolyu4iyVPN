@@ -5,7 +5,6 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -95,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kolyu4iy.vpn.BuildConfig
 import com.kolyu4iy.vpn.MainViewModel
@@ -219,7 +219,7 @@ fun MainScreen(vm: MainViewModel) {
                         pendingInstallFile = file
                         val intent = Intent(
                             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            Uri.parse("package:${context.packageName}"),
+                            "package:${context.packageName}".toUri(),
                         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         runCatching { installPermissionLauncher.launch(intent) }.onFailure { error ->
                             pendingInstallFile = null
@@ -1014,7 +1014,7 @@ private fun routeWord(count: Int): String {
 // ------------------------------------------------------------------ update installation helpers
 
 private fun canInstallPackages(context: Context): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+    context.packageManager.canRequestPackageInstalls()
 
 /** Fires the Android package-installer for [file] through our FileProvider. Returns an error text on failure. */
 private fun launchApkInstall(context: Context, file: File): String? = try {

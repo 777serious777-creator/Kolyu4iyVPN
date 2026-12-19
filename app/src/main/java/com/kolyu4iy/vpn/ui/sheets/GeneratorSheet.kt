@@ -57,7 +57,7 @@ import com.kolyu4iy.vpn.MainViewModel
 import com.kolyu4iy.vpn.core.CustomServerRequest
 import com.kolyu4iy.vpn.core.GeneratedCustomConfig
 import com.kolyu4iy.vpn.core.PacketMask
-import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.ui.components.ChoiceChip
 import com.kolyu4iy.vpn.ui.components.GhostButton
 import com.kolyu4iy.vpn.ui.components.GlassCard
@@ -108,9 +108,9 @@ fun GeneratorSheet(vm: MainViewModel, onClose: () -> Unit) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WarpTab(vm: MainViewModel, onClose: () -> Unit) {
-    var modeId by rememberSaveable { mutableStateOf(MaskMode.AUTO.id) }
+    var engineId by rememberSaveable { mutableStateOf(WarpEngine.STEER.id) }
     var sni by rememberSaveable { mutableStateOf("") }
-    val mode = MaskMode.fromId(modeId)
+    val engine = WarpEngine.fromId(engineId)
 
     GlassCard(
         modifier = Modifier.fillMaxWidth(),
@@ -132,31 +132,37 @@ private fun WarpTab(vm: MainViewModel, onClose: () -> Unit) {
         }
         Spacer(Modifier.height(12.dp))
         Text(
-            "Приложение зарегистрирует устройство, сгенерирует AmneziaWG-конфиг с обфускацией, найдёт доступный сервер и сразу подключится. Приватный ключ создаётся на устройстве и никуда не отправляется.",
+            "Приложение зарегистрирует устройство (или возьмёт сохранённый аккаунт), соберёт конфиг под выбранный движок, найдёт доступный сервер WARP и сразу подключится. Приватный ключ создаётся на устройстве и никуда не отправляется.",
             style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
             color = TextSecondary,
         )
     }
 
     Spacer(Modifier.height(18.dp))
-    SectionTitle("Режим маскировки")
+    SectionTitle("Движок и маскировка")
     Spacer(Modifier.height(8.dp))
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        MaskMode.entries.forEach { item ->
+        WarpEngine.entries.forEach { item ->
             ChoiceChip(
                 text = item.shortTitle,
-                selected = item.id == mode.id,
-                onClick = { modeId = item.id },
+                selected = item.id == engine.id,
+                onClick = { engineId = item.id },
             )
         }
     }
     Spacer(Modifier.height(10.dp))
-    NoticeBox(text = mode.summary, color = Teal)
+    NoticeBox(text = engine.summary, color = Teal)
+    Spacer(Modifier.height(8.dp))
+    Text(
+        "Лестница масок: " + engine.maskLadder.joinToString(" → ") { it.title },
+        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+        color = TextMuted,
+    )
 
-    if (mode.usesQuicSni) {
+    if (engine.supportsSni) {
         Spacer(Modifier.height(14.dp))
         FormField(
             value = sni,
@@ -175,9 +181,16 @@ private fun WarpTab(vm: MainViewModel, onClose: () -> Unit) {
     Spacer(Modifier.height(10.dp))
     StepRow("1", "Аккаунт WARP: регистрация нового или использование сохранённого")
     Spacer(Modifier.height(8.dp))
-    StepRow("2", "Подбор маскировки (начиная с AmneziaWG 2.0) и ближайшего доступного сервера WARP")
+    StepRow("2", "Подбор сервера и маскировки движком ${engine.title}: ${engine.maskLadder.joinToString(" → ") { it.shortTitle }}")
     Spacer(Modifier.height(8.dp))
-    StepRow("3", "Подключение AmneziaWG и проверка трафика через WARP")
+    StepRow(
+        "3",
+        if (engine.traceConfirmations > 1) {
+            "Подключение через libwg-go и ${engine.traceConfirmations} последовательные проверки, что трафик реально идёт через WARP (warp=on)"
+        } else {
+            "Подключение через libwg-go и проверка, что трафик реально идёт через WARP (warp=on)"
+        },
+    )
 
     Spacer(Modifier.height(20.dp))
     NeonButton(
@@ -186,7 +199,7 @@ private fun WarpTab(vm: MainViewModel, onClose: () -> Unit) {
         modifier = Modifier.fillMaxWidth(),
         onClick = {
             onClose()
-            vm.generateWarpAndConnect(mode, sni.trim().ifEmpty { null })
+            vm.generateWarpAndConnect(engine, sni.trim().ifEmpty { null })
         },
     )
     Spacer(Modifier.height(10.dp))

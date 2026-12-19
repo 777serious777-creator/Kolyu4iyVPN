@@ -1,6 +1,7 @@
 package com.kolyu4iy.vpn.core
 
 import android.content.Context
+import androidx.core.content.edit
 import com.kolyu4iy.vpn.core.awg.MaskMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -88,7 +89,7 @@ class ProfileStore(context: Context) {
     private fun persist(profiles: List<Profile>) {
         val array = JSONArray()
         profiles.forEach { array.put(it.toJson()) }
-        prefs.edit().putString(KEY_PROFILES, array.toString()).apply()
+        prefs.edit { putString(KEY_PROFILES, array.toString()) }
     }
 
     fun add(profile: Profile, makeActive: Boolean = true): Profile = synchronized(lock) {
@@ -122,7 +123,7 @@ class ProfileStore(context: Context) {
 
     private fun setActiveInternal(id: String?) {
         _activeId.value = id
-        prefs.edit().putString(KEY_ACTIVE, id).apply()
+        prefs.edit { putString(KEY_ACTIVE, id) }
     }
 
     fun uniqueName(base: String): String {

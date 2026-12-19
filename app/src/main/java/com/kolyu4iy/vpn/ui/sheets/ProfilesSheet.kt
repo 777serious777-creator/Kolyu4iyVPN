@@ -44,7 +44,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kolyu4iy.vpn.MainViewModel
 import com.kolyu4iy.vpn.core.Profile
 import com.kolyu4iy.vpn.core.VpnStatus
-import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.ui.colorFor
 import com.kolyu4iy.vpn.ui.components.Badge
 import com.kolyu4iy.vpn.ui.components.GhostButton
@@ -107,7 +107,7 @@ fun ProfilesSheet(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     onClose()
-                    vm.generateWarpAndConnect(MaskMode.AUTO, null)
+                    vm.generateWarpAndConnect(vm.prefs.warpEngine, null)
                 },
             )
             Spacer(Modifier.height(10.dp))

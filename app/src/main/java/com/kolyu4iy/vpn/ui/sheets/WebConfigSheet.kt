@@ -19,7 +19,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kolyu4iy.vpn.MainViewModel
 import com.kolyu4iy.vpn.core.AppSettings
 import com.kolyu4iy.vpn.core.DnsPreset
-import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.ui.components.GlassCard
 import com.kolyu4iy.vpn.ui.components.NeonButton
 import com.kolyu4iy.vpn.ui.components.SheetHeader
@@ -41,7 +41,7 @@ fun WebConfigSheet(vm: MainViewModel, onClose: () -> Unit) {
     ) {
         SheetHeader(
             title = "Web-генератор WARP",
-            subtitle = "Готовый конфиг через источник warp-generation-config (как на сайте). Настройки применяются перед получением.",
+            subtitle = "Аккаунт из источника warp-generation-config (сторонний сервис) + проверенный подбор сервера выбранным движком. Настройки применяются перед получением.",
             onClose = onClose,
         )
 
@@ -75,14 +75,14 @@ fun WebConfigSheet(vm: MainViewModel, onClose: () -> Unit) {
 
         Spacer(Modifier.height(12.dp))
         GlassCard(modifier = Modifier.fillMaxWidth()) {
-            Text("Маскировка / режим", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+            Text("Движок и маскировка", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
             Spacer(Modifier.height(8.dp))
-            MaskMode.entries.forEach { mode ->
+            WarpEngine.entries.forEach { engine ->
                 OptionRow(
-                    title = mode.title,
-                    subtitle = mode.summary,
-                    selected = settings.warpMaskMode == mode,
-                    onClick = { vm.setWarpMaskMode(mode) },
+                    title = engine.title,
+                    subtitle = engine.summary,
+                    selected = settings.warpEngine == engine,
+                    onClick = { vm.setWarpEngine(engine) },
                 )
             }
         }
@@ -117,7 +117,7 @@ fun WebConfigSheet(vm: MainViewModel, onClose: () -> Unit) {
 
         Spacer(Modifier.height(10.dp))
         Text(
-            "Источник: публичные worker-эндпоинты warp-generation-config (сторонний сервис). Если не сработает — используйте обычный WARP/генератор/импорт.",
+            "Источник аккаунта: публичные worker-эндпоинты warp-generation-config (сторонний сервис). Подбор сервера и проверка трафика выполняются на устройстве; если web-источник недоступен, приложение автоматически перейдёт на встроенный WARP.",
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
             color = TextMuted,
         )

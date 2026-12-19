@@ -10,6 +10,7 @@ import org.amnezia.awg.crypto.KeyPair
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
@@ -229,19 +230,37 @@ class ConfigGeneratorTest {
         MaskMode.entries.forEach { mode ->
             val p = mode.params(null)
             val rendered = WarpConfig.render(account, "162.159.192.1:2408", p)
-            parse(rendered)
-            assertTrue("Jc out of range for $mode", p.jc in 1..128)
-            assertTrue("Jmin too small for $mode", p.jmin in 0..1279)
-            assertTrue("Jmax out of range for $mode", p.jmax in (p.jmin + 1)..1280)
-            if (mode.expanded().first().firstPacket == com.kolyu4iy.vpn.core.awg.FirstPacket.NONE) {
-                assertTrue("HEAVY must not send I1", p.i1 == null)
+            val config = parse(rendered)
+            if (mode == MaskMode.PLAIN) {
+                // Plain WireGuard: no junk, no signature packets, no obfuscation header lines.
+                assertEquals(0, p.jc)
+                assertEquals(0, p.jmin)
+                assertEquals(0, p.jmax)
+                assertNull(p.i1)
+                assertTrue(p.cps.isEmpty())
+                assertFalse(p.hasI1)
+                assertFalse(rendered.contains("Jc ="))
+                assertFalse(rendered.contains("Jmin ="))
+                assertFalse(rendered.contains("Jmax ="))
+                assertFalse(rendered.contains("S1 ="))
+                assertFalse(rendered.contains("H1 ="))
+                assertFalse(rendered.contains("I1 ="))
+                assertEquals(0, config.getInterface().junkPacketCount.orElse(0))
+                assertFalse(config.getInterface().specialJunkI1.isPresent)
             } else {
-                val i1 = p.i1
-                assertNotNull("I1 missing for $mode", i1)
-                if (mode == MaskMode.AUTO || mode == MaskMode.QUIC || mode == MaskMode.AWG2) {
-                    assertEquals(1200, i1!!.size)
+                assertTrue("Jc out of range for $mode", p.jc in 1..128)
+                assertTrue("Jmin too small for $mode", p.jmin in 0..1279)
+                assertTrue("Jmax out of range for $mode", p.jmax in (p.jmin + 1)..1280)
+                if (mode.expanded().first().firstPacket == com.kolyu4iy.vpn.core.awg.FirstPacket.NONE) {
+                    assertTrue("HEAVY must not send I1", p.i1 == null)
                 } else {
-                    assertTrue("I1 too short for $mode: ${i1!!.size}", i1.size >= 32)
+                    val i1 = p.i1
+                    assertNotNull("I1 missing for $mode", i1)
+                    if (mode == MaskMode.AUTO || mode == MaskMode.QUIC || mode == MaskMode.AWG2) {
+                        assertEquals(1200, i1!!.size)
+                    } else {
+                        assertTrue("I1 too short for $mode: ${i1!!.size}", i1.size >= 32)
+                    }
                 }
             }
         }

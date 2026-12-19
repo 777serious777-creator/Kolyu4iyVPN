@@ -11,6 +11,7 @@ import android.util.Log
 import com.kolyu4iy.vpn.core.awg.AwgParams
 import com.kolyu4iy.vpn.core.awg.MaskMode
 import com.kolyu4iy.vpn.core.awg.WarpConfig
+import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.core.probe.CheckReport
 import com.kolyu4iy.vpn.core.probe.ConnectivityProbe
 import com.kolyu4iy.vpn.core.probe.EndpointScanner
@@ -129,9 +130,9 @@ class VpnController(
     /** Consecutive searches in which Android refused to bring the interface up; two in a row abort. */
     private var establishFailures = 0
 
-    /** Last WARP settings, reused when a stalled session has to fail over to another edge. */
+    /** Last WARP engine and SNI, reused when a stalled session has to fail over to another edge. */
     @Volatile
-    private var lastWarpMaskMode: MaskMode = MaskMode.AUTO
+    private var lastWarpEngine: WarpEngine = prefs.warpEngine
 
     @Volatile
     private var lastWarpSni: String? = null
@@ -177,7 +178,7 @@ class VpnController(
                     profile.id, profile.name,
                 )
                 try {
-                    generateWarpAndConnectInternal(prefs.warpMaskMode, sni = null)
+                    generateWarpAndConnectInternal(prefs.warpEngine, sni = null)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Throwable) {
@@ -204,49 +205,47 @@ class VpnController(
         }
     }
 
-    /** Registers/reuses a WARP account, finds an edge that actually carries traffic and connects immediately. */
-    fun generateWarpAndConnect(maskMode: MaskMode, sni: String?) {
+    /** Registers/reuses a WARP account, finds an edge that carries traffic and connects with [engine]. */
+    fun generateWarpAndConnect(engine: WarpEngine, sni: String?) {
+        startWarpConnection(engine, sni, externalAccount = null)
+    }
+
+    /**
+     * Uses a WARP account fetched from the third-party web generator. Traffic still goes through
+     * the same real WARP search and verification as a built-in account.
+     */
+    fun generateWarpAndConnectWithAccount(account: WarpAccount, engine: WarpEngine, sni: String?) {
+        startWarpConnection(engine, sni, externalAccount = account)
+    }
+
+    private fun startWarpConnection(engine: WarpEngine, sni: String?, externalAccount: WarpAccount?) {
         connectJob?.cancel()
         establishFailures = 0
+        val normalizedSni = sni?.trim()?.takeIf { it.isNotEmpty() }
+        lastWarpEngine = engine
+        lastWarpSni = normalizedSni
         connectJob = scope.launch {
             _status.value = VpnStatus.Disconnecting
             bringDownInternal()
-            val modes = linkedSetOf(maskMode)
-            // Automatic fallbacks: keep searching across modes instead of stopping on first failure.
-            when (maskMode) {
-                MaskMode.AUTO -> { modes += MaskMode.AWG2; modes += MaskMode.QUIC; modes += MaskMode.STUN }
-                MaskMode.AWG2 -> { modes += MaskMode.AUTO; modes += MaskMode.QUIC }
-                MaskMode.QUIC -> { modes += MaskMode.AUTO; modes += MaskMode.AWG2; modes += MaskMode.STUN }
-                MaskMode.STUN -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
-                MaskMode.DNS -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
-                MaskMode.SIP -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
-                MaskMode.HEAVY -> { modes += MaskMode.QUIC; modes += MaskMode.AUTO }
+            _status.value = VpnStatus.Preparing(
+                if (externalAccount != null) "Готовим WARP-аккаунт из web-генератора…"
+                else "Готовим WARP-аккаунт…"
+            )
+            try {
+                generateWarpAndConnectInternal(
+                    engine = engine,
+                    sni = normalizedSni,
+                    externalAccount = externalAccount,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "WARP engine ${engine.id} failed", e)
+                bringDownInternal()
+                fail(friendlyError(e))
             }
-            var last: Throwable? = null
-            for ((idx, mode) in modes.toList().withIndex()) {
-                val job = coroutineContext[Job]
-                if (job?.isActive == false) return@launch
-                try {
-                    if (idx > 0) {
-                        _status.value = VpnStatus.Preparing("Предыдущая попытка не сработала. Пробую другой режим: {mode.title}…")
-                        bringDownInternal()
-                    } else {
-                        _status.value = VpnStatus.Preparing("Готовим WARP-аккаунт…")
-                    }
-                    generateWarpAndConnectInternal(mode, sni)
-                    return@launch
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    last = e
-                    Log.w(TAG, "WARP attempt failed mode={mode.id}", e)
-                    bringDownInternal()
-                }
-            }
-            fail(friendlyError(last ?: IllegalStateException("Не удалось подключиться к WARP")))
         }
     }
-    /** Connects a profile generated for a user's own server. Same path as any saved profile. */
     fun connectCustom(profile: Profile) = connect(profile)
 
     fun disconnect() {
@@ -301,7 +300,7 @@ class VpnController(
             bringDownInternal()
             _status.value = VpnStatus.Preparing("Перезапускаем туннели…")
             try {
-                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni)
+                generateWarpAndConnectInternal(lastWarpEngine, lastWarpSni)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -324,7 +323,7 @@ class VpnController(
             bringDownInternal()
             _status.value = VpnStatus.Preparing("Сменяем точки входа…")
             try {
-                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni, excludeEndpoint = exclude)
+                generateWarpAndConnectInternal(lastWarpEngine, lastWarpSni, excludeEndpoint = exclude)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -344,7 +343,7 @@ class VpnController(
             _status.value = VpnStatus.Preparing("Создаём новые WARP-ключи…")
             try {
                 resetWarpAccount(keepLicense = true)
-                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni)
+                generateWarpAndConnectInternal(lastWarpEngine, lastWarpSni)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -431,19 +430,26 @@ class VpnController(
      * is shown honestly as unverified.
      */
     private suspend fun generateWarpAndConnectInternal(
-        maskMode: MaskMode,
+        engine: WarpEngine,
         sni: String?,
         excludeEndpoint: String? = null,
+        externalAccount: WarpAccount? = null,
     ) {
         val job = coroutineContext[Job]
         fun stage(text: String, profile: Profile? = null) {
             if (job?.isActive == true) _status.value = VpnStatus.Preparing(text, profile?.id, profile?.name)
         }
-        lastWarpMaskMode = maskMode
+        lastWarpEngine = engine
         lastWarpSni = sni
 
         val settings = prefs.settings
-        val account = ensureWarpAccount { stage(it) }
+        val account = externalAccount ?: ensureWarpAccount { stage(it) }
+        fun persistExternalAccount() {
+            if (externalAccount == null) return
+            if (prefs.warpAccount?.privateKey == account.privateKey) return
+            prefs.warpAccount = account
+            prefs.starterOnlyUntil = 0L
+        }
         val probe = HandshakeProbe(
             privateKey = Key.fromBase64(account.privateKey).bytes,
             peerPublic = Key.fromBase64(account.peerPublicKey).bytes,
@@ -451,7 +457,7 @@ class VpnController(
         )
         val scanner = EndpointScanner(probe)
 
-        val deadline = SystemClock.elapsedRealtime() + WARP_SEARCH_BUDGET_MS
+        val deadline = SystemClock.elapsedRealtime() + engine.searchBudgetMs
         fun timeLeft() = SystemClock.elapsedRealtime() < deadline
 
         val handshakeOnly = mutableListOf<WarpRoute>()
@@ -463,12 +469,12 @@ class VpnController(
         val failedFamilies = HashSet<String>()
         val tried = HashSet<String>()
 
-        fun canAttempt() = timeLeft() && attempts < MAX_VERIFY_ATTEMPTS
+        fun canAttempt() = timeLeft() && attempts < engine.maxVerifyAttempts
         fun isRuExit(exit: ExitInfo?): Boolean = exit != null && RoutePool.isRuExit(exit.loc, exit.colo)
         fun routeKey(route: WarpRoute): String = "${route.endpoint}|${route.params.mode.id}|${route.mtu}"
 
         /** Returns true once a verified tunnel is up and published as Connected. */
-        suspend fun tryRoute(route: WarpRoute): RouteAttempt {
+        suspend fun tryRoute(route: WarpRoute, confirms: Int): RouteAttempt {
             if (route.endpoint == excludeEndpoint) return RouteAttempt.FAILED
             val startMtu = settings.fixedMtu ?: route.mtu
             val ladder = WarpConfig.mtuSteps(startMtu, allowLadder = settings.fixedMtu == null && mtuRetriesLeft > 0)
@@ -484,7 +490,14 @@ class VpnController(
                 stage("Подключаемся к ${candidate.endpoint}$note…", profile)
                 attempts++
                 stepsRun++
-                when (val outcome = attemptBringUp(profile, checkTraffic = true, keepServiceOnFailure = true)) {
+                when (
+                    val outcome = attemptBringUp(
+                        profile,
+                        checkTraffic = true,
+                        keepServiceOnFailure = true,
+                        confirmations = confirms,
+                    )
+                ) {
                     is BringUp.Connected -> {
                         val exit = outcome.exit
                         if (settings.avoidRuExit && isRuExit(exit) && exit != null) {
@@ -502,6 +515,7 @@ class VpnController(
                             ruSkipped = true
                             break
                         }
+                        persistExternalAccount()
                         rememberAndSave(profile, candidate, sni, exit)
                         return RouteAttempt.CONNECTED
                     }
@@ -525,10 +539,24 @@ class VpnController(
         }
 
         // Fast path: routes that already passed verification, active first, then backups.
+        // Steer repairs the pool first (expired, stale unverified and duplicate entries).
         // Russian-exit routes (known from an earlier check) go last when avoiding RU is enabled.
+        val usablePool = if (engine.repairPool) {
+            val stored = prefs.routePool
+            val repaired = RoutePool.repair(
+                pool = stored,
+                engine = engine,
+                maxAgeMs = REMEMBERED_MAX_AGE_MS,
+                limit = settings.poolSize,
+            )
+            if (repaired != stored) updatePool(repaired)
+            repaired
+        } else {
+            freshPool(prefs.routePool)
+        }
         val poolCandidates = RoutePool.usableFor(
-            pool = freshPool(prefs.routePool),
-            maskMode = maskMode,
+            pool = usablePool,
+            engine = engine,
             excludeEndpoints = setOfNotNull(excludeEndpoint),
             maxAgeMs = REMEMBERED_MAX_AGE_MS,
         ).let { list ->
@@ -546,14 +574,15 @@ class VpnController(
                 continue
             }
             val route = WarpRoute(hit.endpoint, hit.params, hit.rttMs, entry.mtu)
-            when (tryRoute(route)) {
+            when (tryRoute(route, engine.traceConfirmations)) {
                 RouteAttempt.CONNECTED -> return
                 RouteAttempt.RU_SKIPPED -> Unit
                 RouteAttempt.FAILED -> updatePool(RoutePool.remove(prefs.routePool, entry))
             }
         }
 
-        val modes = maskMode.expanded()
+        val modes = engine.maskLadder.distinct()
+        val priorityEndpoints = WarpEndpoints.priorityFor(engine.useExpandedCatalog)
         // Families where edges already answered the probe are left to the next mask: data
         // packets are identical for every mask, so a different family is the better next bet.
         val reachedFamilies = HashSet<String>()
@@ -561,30 +590,34 @@ class VpnController(
             coroutineContext.ensureActive()
             if (!canAttempt()) break
             val params = mode.params(sni)
+            val confirms = engine.traceConfirmations
             var routesInMode = 0
             val seen = HashSet<String>()
-            for (batch in 0 until BATCHES_PER_MODE) {
+            for (batch in 0 until engine.batchesPerMode) {
                 coroutineContext.ensureActive()
-                if (!canAttempt() || routesInMode >= MAX_ROUTES_PER_MODE) break
-                val endpoints = WarpEndpoints.sample(ENDPOINTS_PER_BATCH).filter {
-                    it !in WarpEndpoints.wellKnown && seen.add(it) &&
+                if (!canAttempt() || routesInMode >= engine.maxRoutesPerMode) break
+                val endpoints = WarpEndpoints.sample(
+                    engine.endpointsPerBatch,
+                    steer = engine.useExpandedCatalog,
+                ).filter {
+                    it !in priorityEndpoints && seen.add(it) &&
                         WarpEndpoints.familyOf(it) !in reachedFamilies
                 }
                 val batchEndpoints = buildList {
                     if (batch == 0) {
-                        addAll(WarpEndpoints.wellKnown.filter { WarpEndpoints.familyOf(it) !in reachedFamilies })
+                        addAll(priorityEndpoints.filter { WarpEndpoints.familyOf(it) !in reachedFamilies })
                     }
                     addAll(endpoints)
                 }
                 if (batchEndpoints.isEmpty()) continue
                 val modeLabel = if (modes.size > 1) " ${modeIndex + 1}/${modes.size}" else ""
-                stage("Подбор сервера$modeLabel · маскировка ${mode.title}…")
+                stage("${engine.shortTitle} · подбор сервера$modeLabel · маскировка ${mode.title}…")
                 var lastShown = -1
                 val hits = scanner.scan(batchEndpoints.map { it to params }) { done, total, found ->
                     if (job?.isActive == true && (done == total || done - lastShown >= 6 || found > 0)) {
                         lastShown = done
                         _status.value = VpnStatus.Preparing(
-                            "Маскировка ${mode.title}$modeLabel · проверено $done из $total"
+                            "${engine.shortTitle} · ${mode.title}$modeLabel · проверено $done из $total"
                         )
                     }
                 }
@@ -592,16 +625,26 @@ class VpnController(
                 if (usable.isEmpty()) continue
                 reachedFamilies += usable.map { WarpEndpoints.familyOf(it.endpoint) }
                 val remaining = usable.toMutableList()
-                while (remaining.isNotEmpty() && routesInMode < MAX_ROUTES_PER_MODE && canAttempt()) {
+                while (remaining.isNotEmpty() && routesInMode < engine.maxRoutesPerMode && canAttempt()) {
                     coroutineContext.ensureActive()
                     // Re-ranked after every failure so another family is tried before repeating a bad one.
-                    val next = orderWarpCandidates(remaining, failedFamilies, excludeEndpoint).firstOrNull() ?: break
+                    val next = orderWarpCandidates(
+                        remaining,
+                        failedFamilies,
+                        excludeEndpoint,
+                        preferCoreEdges = engine.preferCoreEdges,
+                    ).firstOrNull() ?: break
                     remaining.remove(next)
                     routesInMode++
-                    when (tryRoute(WarpRoute(next.endpoint, next.params, next.rttMs))) {
+                    when (
+                        tryRoute(
+                            WarpRoute(next.endpoint, next.params, next.rttMs),
+                            confirms = confirms,
+                        )
+                    ) {
                         RouteAttempt.CONNECTED -> {
                             // Keep other live edges from this batch as instant-failover backups.
-                            addBackupCandidates(remaining, sni, excludeEndpoint)
+                            addBackupCandidates(remaining, sni, excludeEndpoint, engine)
                             return
                         }
                         RouteAttempt.RU_SKIPPED -> Unit
@@ -617,8 +660,14 @@ class VpnController(
             coroutineContext.ensureActive()
             val profile = buildWarpProfile(account, route)
             stage("Другого выхода не нашлось · подключаемся через ${route.endpoint}…", profile)
-            val outcome = attemptBringUp(profile, checkTraffic = true, keepServiceOnFailure = true)
+            val outcome = attemptBringUp(
+                profile,
+                checkTraffic = true,
+                keepServiceOnFailure = true,
+                confirmations = engine.traceConfirmations,
+            )
             if (outcome is BringUp.Connected) {
+                persistExternalAccount()
                 rememberAndSave(profile, route, sni, outcome.exit)
                 return
             }
@@ -707,10 +756,15 @@ class VpnController(
             ipv6 = settings.ipv6,
         )
         val summary = buildString {
-            append("Jc ${route.params.jc} · ${route.params.jmin}–${route.params.jmax}")
-            when {
-                route.params.cps.isNotEmpty() -> append(" · ${route.params.mode.shortTitle} · I1–I5")
-                route.params.i1 != null -> append(" · ${route.params.mode.shortTitle}-маска")
+            if (route.params.mode == MaskMode.PLAIN) {
+                append("WireGuard · без обфускации")
+            } else {
+                append("Jc ${route.params.jc} · ${route.params.jmin}–${route.params.jmax}")
+                when {
+                    route.params.cps.isNotEmpty() -> append(" · ${route.params.mode.shortTitle} · I1–I5")
+                    route.params.i1 != null -> append(" · ${route.params.mode.shortTitle}-маска")
+                    else -> append(" · ${route.params.mode.shortTitle}")
+                }
             }
             if (route.mtu != WarpConfig.DEFAULT_MTU) append(" · MTU ${route.mtu}")
             if (!settings.ipv6) append(" · IPv4")
@@ -770,13 +824,22 @@ class VpnController(
      * so they stay visible as "по рукопожатию" until a real connection through them passes the
      * traffic check). One backup per address family is preferred for diversity.
      */
-    private fun addBackupCandidates(hits: List<EndpointScanner.Hit>, sni: String?, excludeEndpoint: String?) {
+    private fun addBackupCandidates(
+        hits: List<EndpointScanner.Hit>,
+        sni: String?,
+        excludeEndpoint: String?,
+        engine: WarpEngine,
+    ) {
         val limit = prefs.settings.poolSize
         val current = freshPool(prefs.routePool)
         val needed = limit - current.size
         if (needed <= 0 || hits.isEmpty()) return
         val existingEndpoints = current.mapTo(HashSet()) { it.endpoint }
-        val ordered = orderWarpCandidates(hits, excludeEndpoint = excludeEndpoint)
+        val ordered = orderWarpCandidates(
+            hits,
+            excludeEndpoint = excludeEndpoint,
+            preferCoreEdges = engine.preferCoreEdges,
+        )
             .filter { it.endpoint !in existingEndpoints }
         if (ordered.isEmpty()) return
         val picked = ArrayList<EndpointScanner.Hit>()
@@ -841,6 +904,7 @@ class VpnController(
         profile: Profile,
         checkTraffic: Boolean = profile.kind == ProfileKind.WARP,
         keepServiceOnFailure: Boolean = false,
+        confirmations: Int = 1,
     ): BringUp {
         val routing = routingPlan()
         val routedConfig = if (routing.restrictsApps) {
@@ -876,7 +940,7 @@ class VpnController(
                 "Рукопожатие есть · проверяем, идёт ли трафик через WARP…",
                 profile.id, profile.name,
             )
-            exit = probeWarpTraffic()
+            exit = probeWarpTraffic(confirmations)
             coroutineContext.ensureActive()
             if (exit == null) {
                 Log.i(TAG, "Handshake with ${profile.endpoint} succeeded but no WARP traffic flowed")
@@ -972,11 +1036,22 @@ class VpnController(
      * True only when a trace request sent through the tunnel reports Cloudflare WARP traffic.
      * The TLS handshake to 1.1.1.1 also needs full-size packets, which makes this an MTU check.
      */
-    private suspend fun probeWarpTraffic(): ExitInfo? {
-        repeat(2) { attempt ->
+    private suspend fun probeWarpTraffic(confirmations: Int = 1): ExitInfo? {
+        val need = confirmations.coerceAtLeast(1)
+        var streak = 0
+        val rounds = need + 1
+        for (round in 0 until rounds) {
+            coroutineContext.ensureActive()
             val info = currentExit()
-            if (info?.warp == true) return info
-            if (attempt == 0) delay(700)
+            if (info?.warp == true) {
+                streak++
+                if (streak >= need) return info
+                // Require consecutive confirmations so a single stray response is not enough.
+                delay(CONFIRM_GAP_MS)
+            } else {
+                streak = 0
+                if (round == 0) delay(700)
+            }
         }
         return null
     }
@@ -1056,7 +1131,7 @@ class VpnController(
                     System.currentTimeMillis(), traffic.rxBytes, traffic.txBytes, hs.coerceAtLeast(0),
                 ) ?: continue
                 Log.i(TAG, "WARP session suspicious: $suspicion; re-checking traffic")
-                val fresh = probeWarpTraffic()
+                val fresh = probeWarpTraffic(lastWarpEngine.traceConfirmations)
                 val still = _status.value
                 if (still !is VpnStatus.Connected || still.profileId != profile.id) break
                 if (fresh != null) {
@@ -1094,7 +1169,7 @@ class VpnController(
             try {
                 // Keeps the VpnService alive while the config is swapped.
                 bringDownInternal(stopService = false)
-                generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni, excludeEndpoint = profile.endpoint)
+                generateWarpAndConnectInternal(lastWarpEngine, lastWarpSni, excludeEndpoint = profile.endpoint)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -1200,7 +1275,7 @@ class VpnController(
                 nextCheck = System.currentTimeMillis() + TUNNEL_CHECK_INTERVAL_MS
                 if (!hasInternet()) continue
                 coroutineContext.ensureActive()
-                val still = runCatching { probeWarpTraffic() }.getOrNull()
+                val still = runCatching { probeWarpTraffic(lastWarpEngine.traceConfirmations) }.getOrNull()
                 val statusNow = _status.value
                 if (statusNow !is VpnStatus.Connected || statusNow.profileId != current.profileId) break
                 if (still != null) {
@@ -1221,7 +1296,7 @@ class VpnController(
                     bringDownInternal()
                     _status.value = VpnStatus.Preparing("Маршрут $endpoint перестал нести трафик · подбираем новый…")
                     try {
-                        generateWarpAndConnectInternal(lastWarpMaskMode, lastWarpSni, excludeEndpoint = endpoint)
+                        generateWarpAndConnectInternal(lastWarpEngine, lastWarpSni, excludeEndpoint = endpoint)
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Throwable) {
@@ -1280,11 +1355,6 @@ class VpnController(
         private const val TAG = "Kolyu4iy/Vpn"
         private const val TUNNEL_NAME = "Kolyu4iyVPN"
         private const val HANDSHAKE_TIMEOUT_MS = 7_000L
-        private const val ENDPOINTS_PER_BATCH = 64
-        private const val BATCHES_PER_MODE = 3
-        private const val MAX_ROUTES_PER_MODE = 5
-        private const val MAX_VERIFY_ATTEMPTS = 18
-        private const val WARP_SEARCH_BUDGET_MS = 120_000L
         private const val REGISTRATION_BUDGET_MS = 12_000L
         private val STARTER_RETRY_WINDOW_MS = TimeUnit.MINUTES.toMillis(15)
         private const val MTU_RETRY_CANDIDATES = 2
@@ -1298,6 +1368,7 @@ class VpnController(
         private const val TRACE_RETRY_MS = 1_000L
         private const val FAST_FAILURE_MS = 2_000L
         private const val VPN_NETWORK_WAIT_MS = 4_000L
+        private const val CONFIRM_GAP_MS = 350L
 
         private const val ESTABLISH_TRIES = 5
         private const val ESTABLISH_RETRY_MS = 400L

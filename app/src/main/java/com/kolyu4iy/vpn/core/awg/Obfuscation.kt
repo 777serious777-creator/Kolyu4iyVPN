@@ -76,11 +76,18 @@ enum class MaskMode(
         shortTitle = "HEAVY",
         summary = "До 120 мусорных пакетов перед рукопожатием. Для самого жёсткого DPI, но требует больше времени.",
         junkCount = 60..120, junkMin = 20..40, junkSpread = 300..800, firstPacket = FirstPacket.NONE,
+    ),
+    PLAIN(
+        id = "plain",
+        title = "WireGuard (без обфускации)",
+        shortTitle = "WG",
+        summary = "Чистый WireGuard без мусорных и сигнатурных пакетов. Быстрее всего и помогает там, где AmneziaWG-заголовки не нужны или режутся.",
+        junkCount = 0..0, junkMin = 0..0, junkSpread = 0..0, firstPacket = FirstPacket.NONE,
     );
 
     /** Concrete presets tried when this mode is selected. AUTO expands into a short ladder. */
     fun expanded(): List<MaskMode> = when (this) {
-        AUTO -> listOf(AWG2, QUIC, STUN, HEAVY)
+        AUTO -> listOf(AWG2, QUIC, STUN, HEAVY, PLAIN)
         else -> listOf(this)
     }
 
@@ -89,6 +96,7 @@ enum class MaskMode(
 
     fun params(sni: String? = null): AwgParams {
         val source = if (this == AUTO) AWG2 else this
+        if (source == PLAIN) return AwgParams(source, jc = 0, jmin = 0, jmax = 0, i1 = null)
         val jc = source.junkCount.pick()
         val jmin = source.junkMin.pick()
         val jmax = (jmin + source.junkSpread.pick()).coerceAtMost(MAX_JUNK)

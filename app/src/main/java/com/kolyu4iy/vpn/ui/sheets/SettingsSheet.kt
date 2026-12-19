@@ -52,7 +52,7 @@ import com.kolyu4iy.vpn.core.AppSettings
 import com.kolyu4iy.vpn.core.DnsPreset
 import com.kolyu4iy.vpn.core.FailoverSensitivity
 import com.kolyu4iy.vpn.core.RememberedRoute
-import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.core.ServiceCatalog
 import com.kolyu4iy.vpn.core.VpnStatus
 import com.kolyu4iy.vpn.core.update.UpdateInfo
@@ -118,6 +118,7 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
             GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
                 KeyValueRow("Профиль", connected.profileName)
                 KeyValueRow("Сервер", connected.endpoint, mono = true, valueColor = Teal)
+                KeyValueRow("Движок WARP", settings.warpEngine.title)
                 KeyValueRow("Маскировка", connected.maskSummary)
                 connected.pingMs?.let { if (it > 0) KeyValueRow("Задержка", "$it мс", mono = true) }
                 val exit = connected.exit
@@ -168,11 +169,18 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
                 hint = "DNS-серверы, которые Android использует внутри VPN-туннеля.",
             )
             ChipSelector(
-                label = "Маскировка WARP (AmneziaWG)",
-                options = MaskMode.entries.map { it to it.title },
-                selected = settings.warpMaskMode,
-                onSelect = vm::setWarpMaskMode,
-                hint = "«Авто» перебирает режимы (AWG 2.0 → QUIC → STUN → тяжёлая). Если WARP плохо подключается, попробуйте зафиксировать AWG 2.0 или QUIC.",
+                label = "Движок WARP",
+                options = WarpEngine.entries.map { it to it.title },
+                selected = settings.warpEngine,
+                onSelect = vm::setWarpEngine,
+                hint = settings.warpEngine.summary,
+            )
+            Text(
+                "Лестница масок: " + settings.warpEngine.maskLadder.joinToString(" → ") { it.title } +
+                    " · лимит попыток ${settings.warpEngine.maxVerifyAttempts}, проверок трафика ${settings.warpEngine.traceConfirmations}",
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                color = Teal,
+                modifier = Modifier.padding(top = 5.dp),
             )
             ChipSelector(
                 label = "Выход WARP",
@@ -276,7 +284,7 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
                 options = listOf(true to "Вкл", false to "Выкл"),
                 selected = settings.autoTunnelCheck,
                 onSelect = vm::setAutoTunnelCheck,
-                hint = "Раз в 10 минут проверяет, что активный маршрут WARP по-прежнему несуит трафик, и заменяет мёртвый маршрут новой точкой входа.",
+                hint = "Раз в 10 минут проверяет, что активный маршрут WARP по-прежнему несёт трафик, и заменяет мёртвый маршрут новой точкой входа.",
             )
         }
 
@@ -523,7 +531,7 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
             }
             Spacer(Modifier.height(12.dp))
             Text(
-                "AmneziaWG — это WireGuard с обфускацией трафика: мусорные пакеты, сигнатурные пакеты I1–I5 (AmneziaWG 2.0), маскировка первого пакета и настраиваемые заголовки. Совместим с серверами AmneziaWG и WireGuard.",
+                "Движки WARP: Steer (расширенный пул точек входа Cloudflare, порты 2408/500/1701/4500, выбор по RTT, лечение пула, обход российских выходов и двойное подтверждение трафика), AmneziaWG 2.0, QUIC/HTTPS, STUN/WebRTC, DNS, SIP, HEAVY и чистый WireGuard без обфускации. Все движки работают через libwg-go и честную проверку трафика warp=on.",
                 style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
                 color = TextSecondary,
             )
@@ -536,7 +544,7 @@ fun SettingsSheet(vm: MainViewModel, onClose: () -> Unit) {
             SectionTitle("Открытый исходный код")
             Spacer(Modifier.height(6.dp))
             Text(
-                "AmneziaWG for Android — Apache-2.0\nByeByeRKN (alexus282) — Apache-2.0, фрагменты кода\nШрифты Manrope, Unbounded, JetBrains Mono — SIL OFL 1.1",
+                "AmneziaWG for Android — Apache-2.0\nByeByeRKN (alexus282) — Apache-2.0, фрагменты кода\nSteer (splify2/steer) — GPL-3.0, идея стратегии WARP-движка (Kotlin-реализация, не встроенное C-ядро)\nШрифты Manrope, Unbounded, JetBrains Mono — SIL OFL 1.1",
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 17.sp),
                 color = TextMuted,
             )

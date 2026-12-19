@@ -1,11 +1,13 @@
 package com.kolyu4iy.vpn.core
 
 import android.content.Context
+import androidx.core.content.edit
 import com.kolyu4iy.vpn.core.awg.AwgParams
 import com.kolyu4iy.vpn.core.awg.Cps
 import com.kolyu4iy.vpn.core.awg.MaskMode
 import com.kolyu4iy.vpn.core.awg.WarpConfig
 import com.kolyu4iy.vpn.core.awg.hexToBytes
+import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.core.warp.WarpAccount
 import org.json.JSONArray
 import org.json.JSONObject
@@ -35,9 +37,13 @@ data class RememberedRoute(
     val verified: Boolean = true,
 ) {
     fun toParams(): AwgParams {
+        val mode = MaskMode.fromId(maskId)
+        if (mode == MaskMode.PLAIN) {
+            return AwgParams(mode, jc = 0, jmin = 0, jmax = 0, i1 = null)
+        }
         val legacyI1 = i1Hex?.let { runCatching { it.hexToBytes() }.getOrNull() }
         return AwgParams(
-            mode = MaskMode.fromId(maskId),
+            mode = mode,
             jc = jc,
             jmin = jmin,
             jmax = jmax,
@@ -150,11 +156,14 @@ data class AppSettings(
     val selectedServices: Set<String> = ServiceCatalog.DEFAULT_SERVICE_IDS,
     /** Periodically verify that WARP still carries traffic and fail over if it does not. */
     val autoTunnelCheck: Boolean = true,
-    /** Mask/obfuscation mode for WARP connections. */
-    val warpMaskMode: MaskMode = MaskMode.AUTO,
+    /** WARP engine: screening strategy and its mask fallback ladder. */
+    val warpEngine: WarpEngine = WarpEngine.STEER,
 ) {
     /** Fixed MTU in bytes, or null when the automatic ladder is selected. */
     val fixedMtu: Int? get() = mtu.takeIf { it > 0 }
+
+    /** Legacy mask view of the selected engine (kept for diagnostics/backward compatibility). */
+    val warpMaskMode: MaskMode get() = warpEngine.primaryMask
 
     companion object {
         const val MTU_AUTO = 0
@@ -185,62 +194,70 @@ class AppPreferences(context: Context) {
             routingMode = AppRoutingMode.fromId(prefs.getString(KEY_ROUTING_MODE, null)),
             selectedServices = selectedServices,
             autoTunnelCheck = prefs.getBoolean(KEY_AUTO_TUNNEL_CHECK, true),
-            warpMaskMode = MaskMode.fromId(prefs.getString(KEY_WARP_MASK_MODE, null)),
+            warpEngine = readWarpEngine(),
         )
+
+    private fun readWarpEngine(): WarpEngine {
+        val stored = prefs.getString(KEY_WARP_ENGINE, null)
+        if (!stored.isNullOrBlank()) return WarpEngine.fromId(stored)
+        // One-time migration from builds that only stored the mask mode.
+        val legacy = MaskMode.fromId(prefs.getString(KEY_WARP_MASK_MODE, null))
+        return WarpEngine.fromLegacyMask(legacy)
+    }
 
     var mtu: Int
         get() = settings.mtu
         set(value) {
             val safe = value.takeIf { it in AppSettings.MTU_OPTIONS } ?: AppSettings.MTU_AUTO
-            prefs.edit().putInt(KEY_MTU, safe).apply()
+            prefs.edit { putInt(KEY_MTU, safe) }
         }
 
     var ipv6Enabled: Boolean
         get() = settings.ipv6
-        set(value) { prefs.edit().putBoolean(KEY_IPV6, value).apply() }
+        set(value) { prefs.edit { putBoolean(KEY_IPV6, value) } }
 
     var dnsPreset: DnsPreset
         get() = settings.dns
-        set(value) { prefs.edit().putString(KEY_DNS, value.id).apply() }
+        set(value) { prefs.edit { putString(KEY_DNS, value.id) } }
 
     var avoidRuExit: Boolean
         get() = settings.avoidRuExit
-        set(value) { prefs.edit().putBoolean(KEY_AVOID_RU_EXIT, value).apply() }
+        set(value) { prefs.edit { putBoolean(KEY_AVOID_RU_EXIT, value) } }
 
     var autoFailover: Boolean
         get() = settings.autoFailover
-        set(value) { prefs.edit().putBoolean(KEY_AUTO_FAILOVER, value).apply() }
+        set(value) { prefs.edit { putBoolean(KEY_AUTO_FAILOVER, value) } }
 
     var failoverSensitivity: FailoverSensitivity
         get() = settings.failoverSensitivity
-        set(value) { prefs.edit().putString(KEY_FAILOVER_SENS, value.id).apply() }
+        set(value) { prefs.edit { putString(KEY_FAILOVER_SENS, value.id) } }
 
     var poolSize: Int
         get() = settings.poolSize
         set(value) {
             val safe = value.coerceIn(AppSettings.MIN_POOL_SIZE, AppSettings.MAX_POOL_SIZE)
-            prefs.edit().putInt(KEY_POOL_SIZE, safe).apply()
+            prefs.edit { putInt(KEY_POOL_SIZE, safe) }
         }
 
     var autoCheckUpdates: Boolean
         get() = settings.autoCheckUpdates
-        set(value) { prefs.edit().putBoolean(KEY_AUTO_UPDATE_CHECK, value).apply() }
+        set(value) { prefs.edit { putBoolean(KEY_AUTO_UPDATE_CHECK, value) } }
 
     var updateRepo: String
         get() = settings.updateRepo
-        set(value) { prefs.edit().putString(KEY_UPDATE_REPO, value.trim()).apply() }
+        set(value) { prefs.edit { putString(KEY_UPDATE_REPO, value.trim()) } }
 
     var lastUpdateCheckAt: Long
         get() = prefs.getLong(KEY_LAST_UPDATE_CHECK_AT, 0L)
-        set(value) { prefs.edit().putLong(KEY_LAST_UPDATE_CHECK_AT, value).apply() }
+        set(value) { prefs.edit { putLong(KEY_LAST_UPDATE_CHECK_AT, value) } }
 
     var updateRateLimitedUntil: Long
         get() = prefs.getLong(KEY_UPDATE_RATE_LIMITED_UNTIL, 0L)
-        set(value) { prefs.edit().putLong(KEY_UPDATE_RATE_LIMITED_UNTIL, value).apply() }
+        set(value) { prefs.edit { putLong(KEY_UPDATE_RATE_LIMITED_UNTIL, value) } }
 
     var routingMode: AppRoutingMode
         get() = settings.routingMode
-        set(value) { prefs.edit().putString(KEY_ROUTING_MODE, value.id).apply() }
+        set(value) { prefs.edit { putString(KEY_ROUTING_MODE, value.id) } }
 
     var selectedServices: Set<String>
         get() {
@@ -248,39 +265,50 @@ class AppPreferences(context: Context) {
             return ServiceCatalog.normalizeIds(raw.split(',').filter { it.isNotBlank() })
         }
         set(value) {
-            prefs.edit()
-                .putString(KEY_SELECTED_SERVICES, ServiceCatalog.normalizeIds(value).joinToString(","))
-                .apply()
+            prefs.edit {
+                putString(KEY_SELECTED_SERVICES, ServiceCatalog.normalizeIds(value).joinToString(","))
+            }
         }
 
     var autoTunnelCheck: Boolean
         get() = settings.autoTunnelCheck
-        set(value) { prefs.edit().putBoolean(KEY_AUTO_TUNNEL_CHECK, value).apply() }
+        set(value) { prefs.edit { putBoolean(KEY_AUTO_TUNNEL_CHECK, value) } }
 
+    /** WARP engine selection, persisted together with the legacy mask key for downgrade safety. */
+    var warpEngine: WarpEngine
+        get() = settings.warpEngine
+        set(value) {
+            prefs.edit {
+                putString(KEY_WARP_ENGINE, value.id)
+                putString(KEY_WARP_MASK_MODE, value.legacyMaskId)
+            }
+        }
+
+    /** Legacy mask setting: reading maps stored engine to its main mask, writing maps back to engine. */
     var warpMaskMode: MaskMode
         get() = settings.warpMaskMode
-        set(value) { prefs.edit().putString(KEY_WARP_MASK_MODE, value.id).apply() }
+        set(value) { warpEngine = WarpEngine.fromLegacyMask(value) }
 
     var warpAccount: WarpAccount?
         get() = prefs.getString(KEY_ACCOUNT, null)?.let { runCatching { WarpAccount.fromJson(it) }.getOrNull() }
         set(value) {
-            prefs.edit().apply {
+            prefs.edit {
                 if (value == null) remove(KEY_ACCOUNT) else putString(KEY_ACCOUNT, value.toJson())
-            }.apply()
+            }
         }
 
     var warpPlusKey: String?
         get() = prefs.getString(KEY_WARP_PLUS, null)
         set(value) {
-            prefs.edit().apply {
+            prefs.edit {
                 if (value.isNullOrBlank()) remove(KEY_WARP_PLUS) else putString(KEY_WARP_PLUS, value.trim())
-            }.apply()
+            }
         }
 
     var warpAccountType: String
         get() = prefs.getString(KEY_ACCOUNT_TYPE, "free") ?: "free"
         set(value) {
-            prefs.edit().putString(KEY_ACCOUNT_TYPE, value).apply()
+            prefs.edit { putString(KEY_ACCOUNT_TYPE, value) }
         }
 
     /** Verified WARP routes, primary first. Falls back to the legacy single remembered route. */
@@ -298,7 +326,7 @@ class AppPreferences(context: Context) {
             return listOfNotNull(RememberedRoute.fromJson(prefs.getString(KEY_LAST_ROUTE, null)))
         }
         set(value) {
-            prefs.edit().apply {
+            prefs.edit {
                 if (value.isEmpty()) {
                     remove(KEY_ROUTE_POOL)
                     remove(KEY_LAST_ROUTE)
@@ -309,7 +337,7 @@ class AppPreferences(context: Context) {
                     // Keep the legacy key in sync for downgrade safety.
                     putString(KEY_LAST_ROUTE, value.first().toJson())
                 }
-            }.apply()
+            }
         }
 
     /** Backwards-compatible view of the primary route. Setting it replaces the whole pool. */
@@ -320,26 +348,29 @@ class AppPreferences(context: Context) {
     /** Index of the next pre-generated starter account to use when Cloudflare registration is blocked. */
     var starterAccountIndex: Int
         get() = prefs.getInt(KEY_STARTER_INDEX, 0)
-        set(value) { prefs.edit().putInt(KEY_STARTER_INDEX, value.coerceAtLeast(0)).apply() }
+        set(value) { prefs.edit { putInt(KEY_STARTER_INDEX, value.coerceAtLeast(0)) } }
 
     /** While this timestamp is in the future, registration is skipped and a starter account is used directly. */
     var starterOnlyUntil: Long
         get() = prefs.getLong(KEY_STARTER_UNTIL, 0L)
-        set(value) { prefs.edit().putLong(KEY_STARTER_UNTIL, value).apply() }
+        set(value) { prefs.edit { putLong(KEY_STARTER_UNTIL, value) } }
 
     fun clearRoutePool() {
-        prefs.edit().remove(KEY_ROUTE_POOL).remove(KEY_LAST_ROUTE).apply()
+        prefs.edit {
+            remove(KEY_ROUTE_POOL)
+            remove(KEY_LAST_ROUTE)
+        }
     }
 
     fun clearWarpAccount(keepLicense: Boolean = false) {
-        prefs.edit().apply {
+        prefs.edit {
             remove(KEY_ACCOUNT)
             remove(KEY_ACCOUNT_TYPE)
             remove(KEY_LAST_ROUTE)
             remove(KEY_ROUTE_POOL)
             remove(KEY_STARTER_UNTIL)
             if (!keepLicense) remove(KEY_WARP_PLUS)
-        }.apply()
+        }
     }
 
     companion object {
@@ -365,5 +396,6 @@ class AppPreferences(context: Context) {
         private const val KEY_SELECTED_SERVICES = "setting_selected_services"
         private const val KEY_AUTO_TUNNEL_CHECK = "setting_auto_tunnel_check"
         private const val KEY_WARP_MASK_MODE = "setting_warp_mask_mode"
+        private const val KEY_WARP_ENGINE = "setting_warp_engine"
     }
 }

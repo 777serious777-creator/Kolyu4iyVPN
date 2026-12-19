@@ -6,12 +6,15 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.kolyu4iy.vpn.MainActivity
 import com.kolyu4iy.vpn.R
 import com.kolyu4iy.vpn.receiver.VpnActionReceiver
+import android.Manifest
 
 /** Ongoing VPN notification shown by the foreground VpnService. */
 object NotificationHelper {
@@ -19,20 +22,18 @@ object NotificationHelper {
     const val NOTIFICATION_ID = 4101
 
     fun ensureChannel(context: Context) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = context.getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-                val channel = NotificationChannel(
-                    CHANNEL_ID,
-                    "Состояние VPN",
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply {
-                    description = "Постоянное уведомление Kolyu4iyVPN во время работы туннеля"
-                    setShowBadge(false)
-                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
-                }
-                manager.createNotificationChannel(channel)
+        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+        if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Состояние VPN",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Постоянное уведомление Kolyu4iyVPN во время работы туннеля"
+                setShowBadge(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
+            manager.createNotificationChannel(channel)
         }
     }
 
@@ -74,6 +75,13 @@ object NotificationHelper {
     }
 
     fun update(context: Context, text: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted || !NotificationManagerCompat.from(context).areNotificationsEnabled()) return
+        }
         runCatching {
             ensureChannel(context)
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, buildOngoing(context, text))

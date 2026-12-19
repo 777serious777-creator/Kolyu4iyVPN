@@ -17,12 +17,14 @@ import com.kolyu4iy.vpn.core.ProfileKind
 import com.kolyu4iy.vpn.core.RememberedRoute
 import com.kolyu4iy.vpn.core.RoutingPlan
 import com.kolyu4iy.vpn.core.VpnStatus
-import com.kolyu4iy.vpn.core.awg.MaskMode
+import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.core.probe.CheckReport
 import com.kolyu4iy.vpn.core.probe.ProbeTarget
 import com.kolyu4iy.vpn.core.update.GitHubUpdater
 import com.kolyu4iy.vpn.core.update.UpdateChecker
 import com.kolyu4iy.vpn.core.update.UpdateState
+import com.kolyu4iy.vpn.core.warp.WarpAccount
+import com.kolyu4iy.vpn.core.warp.WarpExternalSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -51,7 +53,12 @@ sealed interface UiEvent {
 /** What to run once the user grants the Android VPN permission. */
 sealed interface PendingAction {
     data class Connect(val profile: Profile) : PendingAction
-    data class Warp(val mode: MaskMode, val sni: String?) : PendingAction
+    data class Warp(
+        val engine: WarpEngine,
+        val sni: String?,
+        /** Account fetched from the third-party web generator, used instead of registering. */
+        val externalAccount: WarpAccount? = null,
+    ) : PendingAction
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -121,7 +128,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else -> Unit
         }
         val profile = activeProfile.value
-        if (profile != null) connect(profile) else generateWarpAndConnect(MaskMode.AUTO, null)
+        if (profile != null) connect(profile) else generateWarpAndConnect(prefs.warpEngine, null)
     }
 
     /** Repeats whatever failed last (used by the "Повторить" button on the error card). */
@@ -137,8 +144,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         runWithPermission(PendingAction.Connect(profile))
     }
 
-    fun generateWarpAndConnect(mode: MaskMode, sni: String?) {
-        runWithPermission(PendingAction.Warp(mode, sni?.trim()?.ifEmpty { null }))
+    fun generateWarpAndConnect(engine: WarpEngine, sni: String?) {
+        runWithPermission(PendingAction.Warp(engine, sni?.trim()?.ifEmpty { null }))
     }
 
     private fun runWithPermission(action: PendingAction) {
@@ -165,7 +172,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun execute(action: PendingAction) {
         when (action) {
             is PendingAction.Connect -> controller.connect(action.profile)
-            is PendingAction.Warp -> controller.generateWarpAndConnect(action.mode, action.sni)
+            is PendingAction.Warp -> {
+                val external = action.externalAccount
+                if (external != null) {
+                    controller.generateWarpAndConnectWithAccount(external, action.engine, action.sni)
+                } else {
+                    controller.generateWarpAndConnect(action.engine, action.sni)
+                }
+            }
         }
     }
 
@@ -242,13 +256,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSettings()
     }
 
-    fun setWarpMaskMode(mode: com.kolyu4iy.vpn.core.awg.MaskMode) {
-        prefs.warpMaskMode = mode
+    fun setWarpEngine(engine: WarpEngine) {
+        prefs.warpEngine = engine
         refreshSettings()
-        message("Режим маскировки: ${mode.title}")
+        message("Движок WARP: ${engine.title}")
     }
 
     fun applyTelegramPreset() {
+        prefs.warpEngine = WarpEngine.STEER
         prefs.mtu = 1200
         prefs.ipv6Enabled = false
         prefs.dnsPreset = com.kolyu4iy.vpn.core.DnsPreset.CLOUDFLARE
@@ -262,7 +277,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshSettings()
         refreshRoutingPlan()
         message(
-            "Пресет для Telegram применён: IPv4, MTU 1200, DNS Cloudflare, без RU-выхода, быстрый failover. Переподключите VPN.",
+            "Пресет для Telegram применён: движок Steer, IPv4, MTU 1200, DNS Cloudflare, без RU-выхода, быстрый failover. Переподключите VPN.",
             MessageKind.SUCCESS,
         )
     }
@@ -378,41 +393,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------------------------------------------------------------- web generator (third-party)
 
+    /**
+     * Fetches a ready WARP account from the third-party web generator and then runs the same
+     * verified WARP search as a built-in connection (honest traffic check included). If the web
+     * source is unreachable, falls back to the built-in WARP generator/registration.
+     */
     fun importWarpFromWebGenerator() {
         val s = controller.status.value
         if (s is VpnStatus.Preparing || s is VpnStatus.Connected || s is VpnStatus.Disconnecting) return
         viewModelScope.launch {
-            try {
-                val profile = withContext(Dispatchers.IO) {
-                    val source = com.kolyu4iy.vpn.core.warp.WarpExternalSource()
-                    val account = source.fetchAccount()
-                    val endpoint = com.kolyu4iy.vpn.core.probe.WarpEndpoints.wellKnown.random()
-                    val params = prefs.warpMaskMode.params(null)
-                    val settings = prefs.settings
-                    source.buildProfile(
-                        name = "WARP web ${endpoint.substringBefore(':')}",
-                        endpoint = endpoint,
-                        account = account,
-                        params = params,
-                        mtu = settings.fixedMtu ?: com.kolyu4iy.vpn.core.awg.WarpConfig.DEFAULT_MTU,
-                        ipv6 = settings.ipv6,
-                        dns = settings.dns.servers,
-                    ).copy(kind = com.kolyu4iy.vpn.core.ProfileKind.IMPORTED)
-                }
-                store.add(profile, makeActive = true)
-                message("Конфиг из web-источника получен, подключаю…", MessageKind.SUCCESS)
-                connect(profile)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                // Fallback: if third-party web source is unavailable, use built-in WARP generator.
-                message("Web-источник недоступен (). Пробую встроенный WARP…", MessageKind.ERROR)
-                runCatching { generateWarpAndConnect(prefs.warpMaskMode, null) }
-                    .onFailure { err ->
-                        if (err is CancellationException) throw err
-                        message("Не удалось подключиться: ", MessageKind.ERROR)
-                    }
+            val fetched = withContext(Dispatchers.IO) {
+                runCatching { WarpExternalSource().fetchAccount() }
             }
+            val external = fetched.getOrNull()
+            if (external == null) {
+                val error = fetched.exceptionOrNull()
+                if (error is CancellationException) throw error
+                val detail = error?.message?.takeIf { it.isNotBlank() } ?: "нет соединения"
+                message("Web-источник недоступен ($detail). Пробую встроенный WARP…", MessageKind.ERROR)
+                generateWarpAndConnect(prefs.warpEngine, null)
+                return@launch
+            }
+            val account = WarpAccount(
+                id = "external",
+                token = "",
+                privateKey = external.privateKey,
+                peerPublicKey = external.peerPublicKey,
+                addressV4 = external.clientIpv4,
+                addressV6 = external.clientIpv6.ifBlank { "2606:4700:110:8867:3f4a:907:2f98:56d5" },
+                starter = true,
+            )
+            message("Аккаунт из web-генератора получен, подбираю сервер и проверяю трафик…", MessageKind.SUCCESS)
+            runWithPermission(PendingAction.Warp(prefs.warpEngine, null, account))
         }
     }
     // ---------------------------------------------------------------- custom server

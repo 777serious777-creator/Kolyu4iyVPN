@@ -11,6 +11,7 @@ androidxAnnotation = "1.9.1"
 androidxCollection = "1.5.0"
 jsr305 = "3.0.2"
 junit = "4.13.2"
+json = "20240303"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -31,6 +32,7 @@ androidx-annotation = { module = "androidx.annotation:annotation", version.ref =
 androidx-collection = { module = "androidx.collection:collection", version.ref = "androidxCollection" }
 jsr305 = { module = "com.google.code.findbugs:jsr305", version.ref = "jsr305" }
 junit = { module = "junit:junit", version.ref = "junit" }
+json = { module = "org.json:json", version.ref = "json" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
