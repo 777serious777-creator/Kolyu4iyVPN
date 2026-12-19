@@ -11,6 +11,7 @@ import android.util.Log
 import com.kolyu4iy.vpn.core.awg.AwgParams
 import com.kolyu4iy.vpn.core.awg.MaskMode
 import com.kolyu4iy.vpn.core.awg.WarpConfig
+import com.kolyu4iy.vpn.core.engine.SteerRuntime
 import com.kolyu4iy.vpn.core.engine.WarpEngine
 import com.kolyu4iy.vpn.core.probe.CheckReport
 import com.kolyu4iy.vpn.core.probe.ConnectivityProbe
@@ -1062,17 +1063,30 @@ class VpnController(
     /**
      * True only when a trace request sent through the tunnel reports Cloudflare WARP traffic.
      * The TLS handshake to 1.1.1.1 also needs full-size packets, which makes this an MTU check.
+     *
+     * For Steer engine this also runs an independent Steer-like health assessment (trace + HTTPS
+     * 204 + latency/loss score) through the same VPN network, so a route that only "sometimes"
+     * answers trace is not reported as protected.
      */
     private suspend fun probeWarpTraffic(confirmations: Int = 1): ExitInfo? {
         val need = confirmations.coerceAtLeast(1)
         var streak = 0
         val rounds = need + 1
+        var lastExit: ExitInfo? = null
         for (round in 0 until rounds) {
             coroutineContext.ensureActive()
             val info = currentExit()
             if (info?.warp == true) {
                 streak++
-                if (streak >= need) return info
+                lastExit = info
+                if (streak >= need) {
+                    if (lastWarpEngine.steerStrategy) {
+                        val health = withContext(Dispatchers.IO) { steerHealthCheck() }
+                        if (health == null) return null
+                        return health.exit ?: lastExit
+                    }
+                    return info
+                }
                 // Require consecutive confirmations so a single stray response is not enough.
                 delay(CONFIRM_GAP_MS)
             } else {
@@ -1081,6 +1095,15 @@ class VpnController(
             }
         }
         return null
+    }
+
+    /** Steer-like real traffic health check over the active VPN network. */
+    private suspend fun steerHealthCheck(): SteerRuntime.HealthReport? {
+        val network = awaitVpnNetwork() ?: return null
+        val client = SteerRuntime.newBoundClient(network)
+        val report = SteerRuntime.assess(client, attempts = 3)
+        Log.i(TAG, "Steer health: ${report.summary}, passed=${report.passed}")
+        return report.takeIf { it.passed }
     }
 
     /**

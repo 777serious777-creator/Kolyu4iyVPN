@@ -30,7 +30,7 @@ enum class WarpEngine(
         id = "steer",
         title = "Steer",
         shortTitle = "STEER",
-        summary = "Стратегия Steer для WARP: расширенный пул точек входа Cloudflare, порты 2408/500/1701/4500, выбор по RTT, тройная проверка трафика (warp=on) с паузой на стабильность, лечение пула и обход российских выходов. Лестница: AWG 2.0 → QUIC → STUN → WireGuard → HEAVY.",
+        summary = "Новый Steer-подобный движок (с нуля): расширенный пул Cloudflare, приоритет портов 2408/500/1701/4500, выбор по RTT и классу порта, реальная проверка здоровья туннеля (несколько trace warp=on + HTTPS 204 + оценка потерь/задержки), лечение пула и обход RU-выходов. Лестница: AWG 2.0 → QUIC → STUN → WireGuard → HEAVY.",
         primaryMask = MaskMode.AUTO,
         maskLadder = listOf(MaskMode.AWG2, MaskMode.QUIC, MaskMode.STUN, MaskMode.PLAIN, MaskMode.HEAVY),
         steerStrategy = true,
