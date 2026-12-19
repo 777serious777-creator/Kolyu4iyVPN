@@ -1,4 +1,4 @@
-package com.kolyu4iy.vpn.ui.sheets
+﻿package com.kolyu4iy.vpn.ui.sheets
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -190,6 +190,17 @@ private fun WarpTab(vm: MainViewModel, onClose: () -> Unit) {
         },
     )
     Spacer(Modifier.height(10.dp))
+    Spacer(Modifier.height(10.dp))
+    androidx.compose.material3.OutlinedButton(
+        onClick = {
+            onClose()
+            vm.importWarpFromWebGenerator()
+        },
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+    ) {
+        Text("Взять конфиг из web-генератора (warp-generation-config)")
+    }
     Text(
         "Первый запуск может занять до минуты: регистрация WARP и проверка серверов. Доступность WARP зависит от вашего оператора связи.",
         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
@@ -627,3 +638,4 @@ private fun String.intOr(field: String): Int =
 
 private fun String.longOr(field: String): Long =
     trim().toLongOrNull() ?: throw IllegalArgumentException("Поле $field должно быть целым числом")
+

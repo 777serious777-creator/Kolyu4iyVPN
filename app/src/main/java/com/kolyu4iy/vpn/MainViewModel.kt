@@ -376,6 +376,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _events.tryEmit(UiEvent.InstallUpdate(ready.file))
     }
 
+    // ---------------------------------------------------------------- web generator (third-party)
+
+    fun importWarpFromWebGenerator() {
+        val s = controller.status.value
+        if (s is VpnStatus.Preparing || s is VpnStatus.Connected || s is VpnStatus.Disconnecting) return
+        viewModelScope.launch {
+            try {
+                val profile = withContext(Dispatchers.IO) {
+                    val source = com.kolyu4iy.vpn.core.warp.WarpExternalSource()
+                    val account = source.fetchAccount()
+                    val endpoint = com.kolyu4iy.vpn.core.probe.WarpEndpoints.wellKnown.random()
+                    val params = prefs.warpMaskMode.params(null)
+                    val settings = prefs.settings
+                    source.buildProfile(
+                        name = "WARP web ${endpoint.substringBefore(':')}",
+                        endpoint = endpoint,
+                        account = account,
+                        params = params,
+                        mtu = settings.fixedMtu ?: com.kolyu4iy.vpn.core.awg.WarpConfig.DEFAULT_MTU,
+                        ipv6 = settings.ipv6,
+                        dns = settings.dns.servers,
+                    ).copy(kind = com.kolyu4iy.vpn.core.ProfileKind.IMPORTED)
+                }
+                store.add(profile, makeActive = true)
+                message("Конфиг из web-источника получен", MessageKind.SUCCESS)
+                connect(profile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                message("Не удалось получить конфиг из web-источника: ${e.message ?: "ошибка сети"}", MessageKind.ERROR)
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- custom server
 
     fun generateCustom(request: CustomServerRequest): Result<GeneratedCustomConfig> =
