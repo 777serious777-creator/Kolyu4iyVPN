@@ -118,6 +118,7 @@ import com.kolyu4iy.vpn.ui.sheets.GeneratorSheet
 import com.kolyu4iy.vpn.ui.sheets.ImportSheet
 import com.kolyu4iy.vpn.ui.sheets.ProfilesSheet
 import com.kolyu4iy.vpn.ui.sheets.SettingsSheet
+import com.kolyu4iy.vpn.ui.sheets.WebConfigSheet
 import com.kolyu4iy.vpn.ui.theme.Amber
 import com.kolyu4iy.vpn.ui.theme.Ink
 import com.kolyu4iy.vpn.ui.theme.JetBrainsMono
@@ -134,7 +135,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
-private enum class MainSheet { Profiles, Generator, Import, Settings, Check }
+private enum class MainSheet { Profiles, Generator, Import, Settings, Check, WebConfig }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -292,6 +293,8 @@ fun MainScreen(vm: MainViewModel) {
                     onImport = { sheet = MainSheet.Import },
                     onCheck = { sheet = MainSheet.Check },
                 )
+                Spacer(Modifier.height(12.dp))
+                WebGeneratorCard(onOpen = { sheet = MainSheet.WebConfig })
                 Spacer(Modifier.height(18.dp))
                 TunnelActions(
                     status = status,
@@ -328,6 +331,7 @@ fun MainScreen(vm: MainViewModel) {
                     MainSheet.Import -> ImportSheet(vm = vm, onClose = { sheet = null })
                     MainSheet.Settings -> SettingsSheet(vm = vm, onClose = { sheet = null })
                     MainSheet.Check -> CheckSheet(vm = vm, onClose = { sheet = null })
+                    MainSheet.WebConfig -> WebConfigSheet(vm = vm, onClose = { sheet = null })
                 }
             }
         }
@@ -833,6 +837,32 @@ private fun QuickActions(
             icon = Icons.Rounded.Search, title = "Проверка", caption = "Куда пойдёт запрос",
             tint = Violet, onClick = onCheck,
         )
+    }
+}
+
+@Composable
+private fun WebGeneratorCard(onOpen: () -> Unit) {
+    GlassCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Sky, modifier = Modifier.size(20.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Web-генератор WARP", style = MaterialTheme.typography.titleSmall, color = TextPrimary)
+                Text(
+                    "Готовый конфиг с warp-generation-config (как на сайте) + настройки",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                    color = TextMuted,
+                )
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        androidx.compose.material3.OutlinedButton(
+            onClick = onOpen,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Text("Открыть web-генератор")
+        }
     }
 }
 
