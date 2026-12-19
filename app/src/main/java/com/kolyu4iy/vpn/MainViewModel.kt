@@ -400,16 +400,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ).copy(kind = com.kolyu4iy.vpn.core.ProfileKind.IMPORTED)
                 }
                 store.add(profile, makeActive = true)
-                message("Конфиг из web-источника получен", MessageKind.SUCCESS)
+                message("Конфиг из web-источника получен, подключаю…", MessageKind.SUCCESS)
                 connect(profile)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
-                message("Не удалось получить конфиг из web-источника: ${e.message ?: "ошибка сети"}", MessageKind.ERROR)
+                // Fallback: if third-party web source is unavailable, use built-in WARP generator.
+                message("Web-источник недоступен (). Пробую встроенный WARP…", MessageKind.ERROR)
+                runCatching { generateWarpAndConnect(prefs.warpMaskMode, null) }
+                    .onFailure { err ->
+                        if (err is CancellationException) throw err
+                        message("Не удалось подключиться: ", MessageKind.ERROR)
+                    }
             }
         }
     }
-
     // ---------------------------------------------------------------- custom server
 
     fun generateCustom(request: CustomServerRequest): Result<GeneratedCustomConfig> =
