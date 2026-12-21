@@ -104,7 +104,7 @@ fun ImportSheet(vm: MainViewModel, onClose: () -> Unit) {
             .padding(bottom = 20.dp)
             .verticalScroll(rememberScrollState()),
     ) {
-        SheetHeader("Импорт конфигурации", "Вставьте .conf от AmneziaWG или WireGuard", onClose)
+        SheetHeader("Импорт конфигурации", "Вставьте .conf (AmneziaWG/WireGuard) или ссылки vless/vmess/ss/trojan/hy2 / подписку", onClose)
         Spacer(Modifier.height(16.dp))
 
         OutlinedTextField(
@@ -154,10 +154,10 @@ fun ImportSheet(vm: MainViewModel, onClose: () -> Unit) {
                 error = null
             },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Текст конфигурации", style = MaterialTheme.typography.bodySmall) },
+            label = { Text("Конфиг / ссылка / подписка", style = MaterialTheme.typography.bodySmall) },
             placeholder = {
                 Text(
-                    "[Interface]\nPrivateKey = ...\nAddress = ...\n\n[Peer]\nPublicKey = ...\nEndpoint = host:port",
+                    "[Interface] ...\nили vless://... / vmess://... / ss://... / trojan://... / hysteria2://...\nили base64-подписка",
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono, fontSize = 12.sp, lineHeight = 18.sp),
                 )
             },
@@ -182,7 +182,7 @@ fun ImportSheet(vm: MainViewModel, onClose: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             enabled = !reading,
             onClick = {
-                val failure = vm.importConfig(text, name, connectNow = true)
+                val failure = vm.importConfigOrLinks(text, name, connectNow = true)
                 if (failure == null) onClose() else error = failure
             },
         )
@@ -192,19 +192,19 @@ fun ImportSheet(vm: MainViewModel, onClose: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             enabled = !reading,
             onClick = {
-                val failure = vm.importConfig(text, name, connectNow = false)
+                val failure = vm.importConfigOrLinks(text, name, connectNow = false)
                 if (failure == null) onClose() else error = failure
             },
         )
 
         Spacer(Modifier.height(14.dp))
         NoticeBox(
-            "Текст конфигурации не изменяется. Приватный ключ хранится только в приватном хранилище приложения. Сервер должен быть настроен на этот ключ и совместим с указанными параметрами AmneziaWG.",
+            "WG/AmneziaWG конфиги подключаются встроенным движком. Ссылки vless/vmess/ss/trojan/hysteria2 и подписки сохраняются в профилях для управления/копирования; их in-app подключение требует встроенного Xray/Sing-box ядра (в этой сборке не bundled).",
             color = Teal,
         )
         Spacer(Modifier.height(10.dp))
         Text(
-            "Поддерживаются файлы AmneziaWG и WireGuard (разделы [Interface] и [Peer]).",
+            "Поддерживаются: .conf AmneziaWG/WireGuard, ссылки vless/vmess/ss/trojan/hysteria2/hy2, base64-подписки.",
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp, fontWeight = FontWeight.Normal),
             color = TextMuted,
             textAlign = TextAlign.Center,

@@ -25,6 +25,7 @@ import com.kolyu4iy.vpn.core.update.UpdateChecker
 import com.kolyu4iy.vpn.core.update.UpdateState
 import com.kolyu4iy.vpn.core.warp.WarpAccount
 import com.kolyu4iy.vpn.core.warp.WarpExternalSource
+import com.kolyu4iy.vpn.core.links.ShareLinkParser
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -141,6 +142,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun connect(profile: Profile) {
         store.setActive(profile.id)
+        if (!profile.isWireGuardConfig) {
+            message(
+                "${profile.protocolLabel ?: "Эта ссылка"} сохранена в профилях. " +
+                    "Встроенный движок подключает WARP/AmneziaWG/WireGuard конфиги; " +
+                    "для VLESS/VMess/SS/Trojan/Hysteria2 используйте импорт .conf/WG или внешний Xray/Sing-box клиент, " +
+                    "а ссылку можно скопировать из профиля.",
+                MessageKind.ERROR,
+            )
+            return
+        }
         runWithPermission(PendingAction.Connect(profile))
     }
 
@@ -473,11 +484,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------------------------------------------------------------- import
 
-    /** Validates and saves a `.conf`. Returns an error message, or null on success. */
-    fun importConfig(text: String, name: String?, connectNow: Boolean): String? {
-        if (text.isBlank()) return "Вставьте текст конфигурации или выберите файл .conf"
+    /** Imports a .conf (WireGuard/AmneziaWG) or share links/subscription (vless/vmess/ss/trojan/hy2). */
+    fun importConfigOrLinks(text: String, name: String?, connectNow: Boolean): String? {
+        if (text.isBlank()) return "Вставьте конфиг .conf, ссылку или подписку"
+        val trimmed = text.trim()
+        val looksLikeLinks = trimmed.lineSequence().any { line ->
+            val l = line.trim().lowercase()
+            l.startsWith("vless://") || l.startsWith("vmess://") || l.startsWith("ss://") ||
+                l.startsWith("trojan://") || l.startsWith("hysteria2://") || l.startsWith("hy2://") ||
+                l.startsWith("wg://")
+        } || (!trimmed.contains("[Interface]", ignoreCase = true) && ShareLinkParser.decodeMaybeBase64(trimmed).lineSequence().any {
+            val l = it.trim().lowercase()
+            l.startsWith("vless://") || l.startsWith("vmess://") || l.startsWith("ss://") || l.startsWith("trojan://") || l.startsWith("hysteria2://") || l.startsWith("hy2://")
+        })
+        if (looksLikeLinks) return importLinks(trimmed, name)
+
         val parsed = try {
-            ConfigGenerator.parseImported(text)
+            ConfigGenerator.parseImported(trimmed)
         } catch (e: Exception) {
             return "Не удалось разобрать конфигурацию: ${e.message ?: "неизвестная ошибка"}"
         }
@@ -487,7 +510,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val profile = Profile(
             name = store.uniqueName(baseName),
             kind = ProfileKind.IMPORTED,
-            config = text.replace("\r\n", "\n").trim() + "\n",
+            config = trimmed.replace("\r\n", "\n").trim() + "\n",
             endpoint = parsed.endpoint,
             maskId = "custom",
             obfuscationSummary = parsed.obfuscationSummary,
@@ -495,6 +518,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.add(profile, makeActive = true)
         message("Профиль «${profile.name}» добавлен", MessageKind.SUCCESS)
         if (connectNow) runWithPermission(PendingAction.Connect(profile))
+        return null
+    }
+
+    /** Parses share links/subscription text and stores them as link profiles. */
+    fun importLinks(text: String, name: String?): String? {
+        val links = ShareLinkParser.parseSubscription(text)
+        if (links.isEmpty()) return "Не найдено ссылок. Поддерживаются vless:// vmess:// ss:// trojan:// hysteria2:// hy2:// и подписки (base64)."
+        var first: Profile? = null
+        for ((index, link) in links.withIndex()) {
+            val base = name?.trim()?.takeIf { it.isNotEmpty() }?.let { if (links.size == 1) it else "$it ${index + 1}" }
+                ?: link.name.take(40).ifBlank { link.protocol.label }
+            val profile = Profile(
+                name = store.uniqueName(base),
+                kind = ProfileKind.LINK,
+                config = link.original,
+                endpoint = listOfNotNull(link.host.takeIf { it.isNotBlank() }, link.port?.toString()).joinToString(":"),
+                maskId = "link",
+                obfuscationSummary = "${link.protocol.label} · ссылка сохранена (требуется внешний Xray/Sing-box движок)",
+                sourceLink = link.original,
+                protocolLabel = link.protocol.label,
+            )
+            store.add(profile, makeActive = first == null)
+            if (first == null) first = profile
+        }
+        message(
+            if (links.size == 1) "Ссылка «${first?.name}» сохранена" else "Импортировано ссылок: ${links.size}",
+            MessageKind.SUCCESS,
+        )
         return null
     }
 

@@ -172,6 +172,13 @@ class VpnController(
     fun connect(profile: Profile) {
         connectJob?.cancel()
         establishFailures = 0
+        if (!profile.isWireGuardConfig) {
+            _status.value = VpnStatus.Failed(
+                "${profile.protocolLabel ?: "Эта ссылка"} сохранена, но встроенный движок этого профиля не поддерживает подключение " +
+                    "vless/vmess/ss/trojan/hysteria2. Используйте WARP/AmneziaWG/WireGuard профиль или внешний Xray/Sing-box клиент.",
+            )
+            return
+        }
         if (profile.kind == ProfileKind.WARP) {
             connectJob = scope.launch {
                 _status.value = VpnStatus.Disconnecting

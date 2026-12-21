@@ -47,6 +47,7 @@ import androidx.compose.material.icons.rounded.Autorenew
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Refresh
@@ -645,12 +646,14 @@ internal fun iconFor(kind: ProfileKind): ImageVector = when (kind) {
     ProfileKind.WARP -> Icons.Rounded.Bolt
     ProfileKind.CUSTOM -> Icons.Rounded.Router
     ProfileKind.IMPORTED -> Icons.Rounded.Description
+    ProfileKind.LINK -> Icons.Rounded.Link
 }
 
 internal fun colorFor(kind: ProfileKind): Color = when (kind) {
     ProfileKind.WARP -> Lime
     ProfileKind.CUSTOM -> Teal
     ProfileKind.IMPORTED -> Sky
+    ProfileKind.LINK -> Amber
 }
 
 @Composable

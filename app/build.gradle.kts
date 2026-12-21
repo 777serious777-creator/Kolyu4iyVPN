@@ -27,8 +27,8 @@ android {
         applicationId = "com.kolyu4iy.vpn"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.0.17"
+        versionCode = 19
+        versionName = "1.0.18"
         buildConfigField("String", "UPDATE_REPO", "\"$updateRepo\"")
     }
 

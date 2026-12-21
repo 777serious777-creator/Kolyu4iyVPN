@@ -14,11 +14,14 @@ enum class ProfileKind(val label: String) {
     WARP("WARP"),
     CUSTOM("Свой сервер"),
     IMPORTED("Импорт"),
+    LINK("Ссылка/подписка"),
 }
 
 /**
- * A saved AmneziaWG configuration. [config] contains the private key, so it never leaves the
- * app's private storage unless the user explicitly exports it.
+ * A saved profile. For WARP/CUSTOM/IMPORTED this stores an AmneziaWG/WireGuard config ([config]
+ * contains the private key, so it never leaves app-private storage unless explicitly exported).
+ * For [ProfileKind.LINK] it stores the original share link/subscription item; such profiles are
+ * managed/imported in-app but are not connected by the built-in WireGuard backend.
  */
 data class Profile(
     val id: String = UUID.randomUUID().toString(),
@@ -32,8 +35,11 @@ data class Profile(
     val pingMs: Long? = null,
     val clientPublicKey: String? = null,
     val serverSnippet: String? = null,
+    val sourceLink: String? = null,
+    val protocolLabel: String? = null,
 ) {
     val maskMode: MaskMode get() = MaskMode.fromId(maskId)
+    val isWireGuardConfig: Boolean get() = kind != ProfileKind.LINK
 
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
@@ -47,6 +53,8 @@ data class Profile(
         .put("pingMs", pingMs ?: JSONObject.NULL)
         .put("clientPublicKey", clientPublicKey ?: JSONObject.NULL)
         .put("serverSnippet", serverSnippet ?: JSONObject.NULL)
+        .put("sourceLink", sourceLink ?: JSONObject.NULL)
+        .put("protocolLabel", protocolLabel ?: JSONObject.NULL)
 
     companion object {
         fun fromJson(obj: JSONObject): Profile = Profile(
@@ -61,6 +69,8 @@ data class Profile(
             pingMs = if (obj.isNull("pingMs")) null else obj.optLong("pingMs"),
             clientPublicKey = if (obj.isNull("clientPublicKey")) null else obj.optString("clientPublicKey"),
             serverSnippet = if (obj.isNull("serverSnippet")) null else obj.optString("serverSnippet"),
+            sourceLink = if (obj.isNull("sourceLink")) null else obj.optString("sourceLink"),
+            protocolLabel = if (obj.isNull("protocolLabel")) null else obj.optString("protocolLabel"),
         )
     }
 }
