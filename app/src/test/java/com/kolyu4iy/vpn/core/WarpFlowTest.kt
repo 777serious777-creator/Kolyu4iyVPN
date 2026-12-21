@@ -138,6 +138,43 @@ class WarpFlowTest {
         assertTrue(relaxed.contains("трафик через туннель не идёт"))
     }
 
+    // ---------------------------------------------------------------- RU fallback search budget
+
+    @Test
+    fun searchDeadlineIsBoundedOnlyAfterVerifiedRuFallbackIsKnown() {
+        val budget = 100_000L
+        assertEquals(budget, searchDeadlineMs(budget, firstRuFallbackAtMs = null, avoidRuExit = true))
+        // Avoid-RU off: a verified RU route is used right away, so there is no fallback window.
+        assertEquals(budget, searchDeadlineMs(budget, firstRuFallbackAtMs = 10_000L, avoidRuExit = false))
+        assertEquals(
+            10_000L + RU_FALLBACK_SEARCH_MS,
+            searchDeadlineMs(budget, firstRuFallbackAtMs = 10_000L, avoidRuExit = true),
+        )
+        // The fallback window never extends the engine's own budget.
+        assertEquals(5_000L, searchDeadlineMs(5_000L, firstRuFallbackAtMs = 1_000L, avoidRuExit = true))
+    }
+
+    @Test
+    fun handshakeWaitIsClampedToSearchWindow() {
+        assertEquals(7_000L, handshakeWaitMs(nowMs = 1_000L, searchDeadlineMs = null, maxMs = 7_000L))
+        assertEquals(7_000L, handshakeWaitMs(nowMs = 1_000L, searchDeadlineMs = 20_000L, maxMs = 7_000L))
+        assertEquals(3_000L, handshakeWaitMs(nowMs = 10_000L, searchDeadlineMs = 13_000L, maxMs = 7_000L))
+        assertNull(handshakeWaitMs(nowMs = 13_000L, searchDeadlineMs = 13_000L, maxMs = 7_000L))
+        assertNull(handshakeWaitMs(nowMs = 14_000L, searchDeadlineMs = 13_000L, maxMs = 7_000L))
+    }
+
+    @Test
+    fun ruFallbackPolicySkipsExtraRuCandidatesAndStopsLateAttempts() {
+        assertFalse(skipExtraRuPoolCandidate(avoidRuExit = false, hasVerifiedRuFallback = true, routeIsRuExit = true))
+        assertFalse(skipExtraRuPoolCandidate(avoidRuExit = true, hasVerifiedRuFallback = false, routeIsRuExit = true))
+        assertFalse(skipExtraRuPoolCandidate(avoidRuExit = true, hasVerifiedRuFallback = true, routeIsRuExit = false))
+        assertTrue(skipExtraRuPoolCandidate(avoidRuExit = true, hasVerifiedRuFallback = true, routeIsRuExit = true))
+
+        assertTrue(hasAttemptWindow(nowMs = 1_000L, deadlineMs = 3_000L))
+        assertFalse(hasAttemptWindow(nowMs = 1_001L, deadlineMs = 3_000L))
+        assertFalse(hasAttemptWindow(nowMs = 5_000L, deadlineMs = 3_000L))
+    }
+
     // ---------------------------------------------------------------- stall detector
 
     @Test

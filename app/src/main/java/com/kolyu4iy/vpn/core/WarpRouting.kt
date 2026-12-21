@@ -33,6 +33,56 @@ internal fun orderWarpCandidates(
         .toList()
 
 /**
+ * How long the search may keep looking for a non-RU exit once a verified Russian-exit route is
+ * already known. Without this bound a network where every WARP route exits in Russia spends the
+ * whole engine budget (up to 150 s) rejecting working routes before falling back to one of them.
+ */
+internal const val RU_FALLBACK_SEARCH_MS = 8_000L
+
+/** A new tunnel attempt is only started while at least this much of the search window is left. */
+internal const val MIN_ATTEMPT_WINDOW_MS = 2_000L
+
+/**
+ * Deadline for the current search: the engine budget, or a short window after the first working
+ * Russian-exit route was found while "avoid RU exit" is on. The verified RU route stays the
+ * fallback, so the search for another exit is bounded instead of burning the whole budget.
+ */
+internal fun searchDeadlineMs(
+    budgetDeadlineMs: Long,
+    firstRuFallbackAtMs: Long?,
+    avoidRuExit: Boolean,
+    ruSearchMs: Long = RU_FALLBACK_SEARCH_MS,
+): Long = if (!avoidRuExit || firstRuFallbackAtMs == null) {
+    budgetDeadlineMs
+} else {
+    minOf(budgetDeadlineMs, firstRuFallbackAtMs + ruSearchMs)
+}
+
+/** Remaining time to wait for a handshake, clamped to the search window; null when it is over. */
+internal fun handshakeWaitMs(nowMs: Long, searchDeadlineMs: Long?, maxMs: Long): Long? {
+    if (searchDeadlineMs == null) return maxMs
+    val remaining = searchDeadlineMs - nowMs
+    return if (remaining <= 0L) null else minOf(maxMs, remaining)
+}
+
+/** True while there is still enough of the search window left to start a new tunnel attempt. */
+internal fun hasAttemptWindow(
+    nowMs: Long,
+    deadlineMs: Long,
+    minWindowMs: Long = MIN_ATTEMPT_WINDOW_MS,
+): Boolean = deadlineMs - nowMs >= minWindowMs
+
+/**
+ * Saved Russian-exit candidates are skipped once one verified RU fallback is already known:
+ * verifying more of them would only repeat the same exit and delay the connection.
+ */
+internal fun skipExtraRuPoolCandidate(
+    avoidRuExit: Boolean,
+    hasVerifiedRuFallback: Boolean,
+    routeIsRuExit: Boolean,
+): Boolean = avoidRuExit && hasVerifiedRuFallback && routeIsRuExit
+
+/**
  * Final message when no WARP route passed the traffic check. In [verifiedOnly] mode
  * handshake-only routes are not used at all, so the message says that plainly.
  */

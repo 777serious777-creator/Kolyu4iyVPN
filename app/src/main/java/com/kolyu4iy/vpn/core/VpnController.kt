@@ -465,7 +465,15 @@ class VpnController(
         val scanner = EndpointScanner(probe)
 
         val deadline = SystemClock.elapsedRealtime() + engine.searchBudgetMs
-        fun timeLeft() = SystemClock.elapsedRealtime() < deadline
+        // Set when the first working route with a Russian exit is found while avoiding RU exits.
+        // From then on the search for another exit is bounded, so a network where every WARP
+        // route exits in Russia still connects quickly instead of burning the whole engine budget.
+        var firstRuFallbackAt: Long? = null
+        fun activeDeadline(): Long = searchDeadlineMs(
+            budgetDeadlineMs = deadline,
+            firstRuFallbackAtMs = firstRuFallbackAt,
+            avoidRuExit = settings.avoidRuExit,
+        )
 
         val handshakeOnly = mutableListOf<WarpRoute>()
         val ruFallbacks = mutableListOf<Pair<WarpRoute, ExitInfo>>()
@@ -476,7 +484,8 @@ class VpnController(
         val failedFamilies = HashSet<String>()
         val tried = HashSet<String>()
 
-        fun canAttempt() = timeLeft() && attempts < engine.maxVerifyAttempts
+        fun canAttempt() = attempts < engine.maxVerifyAttempts &&
+            hasAttemptWindow(SystemClock.elapsedRealtime(), activeDeadline())
         fun isRuExit(exit: ExitInfo?): Boolean = exit != null && RoutePool.isRuExit(exit.loc, exit.colo)
         fun routeKey(route: WarpRoute): String = "${route.endpoint}|${route.params.mode.id}|${route.mtu}"
 
@@ -503,18 +512,22 @@ class VpnController(
                         checkTraffic = true,
                         keepServiceOnFailure = true,
                         confirmations = confirms,
+                        searchDeadline = activeDeadline(),
                     )
                 ) {
                     is BringUp.Connected -> {
                         val exit = outcome.exit
                         if (settings.avoidRuExit && isRuExit(exit) && exit != null) {
-                            // The tunnel works, but the egress is in Russia. Keep it as a fallback
-                            // and look for a route that leaves through another country.
+                            // The tunnel works, but the egress is in Russia. Keep it as a verified
+                            // fallback and look for a route that leaves through another country,
+                            // but only for a short bounded window (see RU_FALLBACK_SEARCH_MS).
                             sawHandshake = true
                             val place = listOf(exit.colo, exit.loc).filter { it.isNotBlank() }.joinToString(" · ")
                             lastFailure = "Выход через Россию ($place): других рабочих маршрутов не нашлось."
+                            Log.i(TAG, "Route ${candidate.endpoint} exits in RU ($place); keeping it as fallback")
                             if (ruFallbacks.none { routeKey(it.first) == routeKey(candidate) }) {
                                 ruFallbacks += candidate to exit
+                                if (firstRuFallbackAt == null) firstRuFallbackAt = SystemClock.elapsedRealtime()
                             }
                             rememberBackup(candidate, sni, exit, verified = true)
                             stage("Выход через Россию ($place) · ищем сервер с другим выходом…", profile)
@@ -577,18 +590,24 @@ class VpnController(
         for (entry in poolCandidates) {
             coroutineContext.ensureActive()
             if (!canAttempt()) break
+            // Once one Russian-exit route is verified, further RU pool entries add nothing:
+            // the fresh search below is bounded and the first fallback is already known.
+            if (skipExtraRuPoolCandidate(settings.avoidRuExit, ruFallbacks.isNotEmpty(), entry.isRuExit)) continue
             stage("Проверяем сохранённый сервер ${entry.endpoint}…")
             val params = entry.toParams()
-            val hit = scanner.scan(listOf(entry.endpoint to params)).firstOrNull()
+            val scanBudget = activeDeadline() - SystemClock.elapsedRealtime()
+            val hit = scanner.scan(listOf(entry.endpoint to params), budgetMs = scanBudget).firstOrNull()
             if (hit == null) {
                 updatePool(RoutePool.remove(prefs.routePool, entry))
                 continue
             }
+            if (!canAttempt()) break
             val route = WarpRoute(hit.endpoint, hit.params, hit.rttMs, entry.mtu)
             when (tryRoute(route, engine.traceConfirmations)) {
                 RouteAttempt.CONNECTED -> return
                 RouteAttempt.RU_SKIPPED -> Unit
-                RouteAttempt.FAILED -> updatePool(RoutePool.remove(prefs.routePool, entry))
+                // A timeout caused by the search window ending (not a dead route) keeps the entry.
+                RouteAttempt.FAILED -> if (canAttempt()) updatePool(RoutePool.remove(prefs.routePool, entry))
             }
         }
 
@@ -624,7 +643,9 @@ class VpnController(
                 val modeLabel = if (modes.size > 1) " ${modeIndex + 1}/${modes.size}" else ""
                 stage("${engine.shortTitle} · подбор сервера$modeLabel · маскировка ${mode.title}…")
                 var lastShown = -1
-                val hits = scanner.scan(batchEndpoints.map { it to params }) { done, total, found ->
+                val scanBudget = activeDeadline() - SystemClock.elapsedRealtime()
+                if (scanBudget <= 0L) break
+                val hits = scanner.scan(batchEndpoints.map { it to params }, budgetMs = scanBudget) { done, total, found ->
                     if (job?.isActive == true && (done == total || done - lastShown >= 6 || found > 0)) {
                         lastShown = done
                         _status.value = VpnStatus.Preparing(
@@ -671,6 +692,7 @@ class VpnController(
             coroutineContext.ensureActive()
             val profile = buildWarpProfile(account, route)
             stage("Другого выхода не нашлось · подключаемся через ${route.endpoint}…", profile)
+            Log.i(TAG, "Non-RU search window is over; connecting to verified RU fallback ${route.endpoint}")
             val outcome = attemptBringUp(
                 profile,
                 checkTraffic = true,
@@ -915,13 +937,20 @@ class VpnController(
      * with [checkTraffic], checks that real traffic reaches Cloudflare through the tunnel before
      * reporting Connected. On failure the tunnel is closed; with [keepServiceOnFailure] the
      * foreground VpnService stays alive so the next failover attempt can reuse it.
+     *
+     * [searchDeadline] (elapsedRealtime) bounds the handshake wait of search attempts, so a
+     * silent server cannot hold the whole search past its budget.
      */
     private suspend fun attemptBringUp(
         profile: Profile,
         checkTraffic: Boolean = profile.kind == ProfileKind.WARP,
         keepServiceOnFailure: Boolean = false,
         confirmations: Int = 1,
+        searchDeadline: Long? = null,
     ): BringUp {
+        if (handshakeWaitMs(SystemClock.elapsedRealtime(), searchDeadline, HANDSHAKE_TIMEOUT_MS) == null) {
+            return BringUp.Failed(SEARCH_TIME_UP)
+        }
         val routing = routingPlan()
         val routedConfig = if (routing.restrictsApps) {
             AppRouting.injectIncludedApplications(profile.config, routing.includedPackages)
@@ -943,11 +972,19 @@ class VpnController(
         _status.value = VpnStatus.Preparing("Ожидаем рукопожатие с сервером…", profile.id, profile.name)
         NotificationHelper.update(appContext, "Подключение к ${profile.endpoint}…")
 
-        val handshakeOk = waitForHandshake()
+        val handshakeBudget = handshakeWaitMs(SystemClock.elapsedRealtime(), searchDeadline, HANDSHAKE_TIMEOUT_MS)
+        if (handshakeBudget == null) {
+            bringDownInternal(stopService = !keepServiceOnFailure)
+            return BringUp.Failed(SEARCH_TIME_UP)
+        }
+        val handshakeOk = waitForHandshake(handshakeBudget)
         coroutineContext.ensureActive()
         if (!handshakeOk) {
             bringDownInternal(stopService = !keepServiceOnFailure)
-            return BringUp.Failed("Сервер ${profile.endpoint} не ответил на подключение.")
+            val searchExpired = searchDeadline != null && SystemClock.elapsedRealtime() >= searchDeadline
+            return BringUp.Failed(
+                if (searchExpired) SEARCH_TIME_UP else "Сервер ${profile.endpoint} не ответил на подключение."
+            )
         }
 
         var exit: ExitInfo? = null
@@ -1046,8 +1083,8 @@ class VpnController(
         (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && this is ForegroundServiceStartNotAllowedException) ||
             (this is IllegalStateException && message?.contains("Not allowed to start service") == true)
 
-    private suspend fun waitForHandshake(): Boolean {
-        val deadline = SystemClock.elapsedRealtime() + HANDSHAKE_TIMEOUT_MS
+    private suspend fun waitForHandshake(timeoutMs: Long = HANDSHAKE_TIMEOUT_MS): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
         while (SystemClock.elapsedRealtime() < deadline) {
             coroutineContext.ensureActive()
             val hs = withContext(Dispatchers.IO) { runCatching { backend.getLastHandshake(tunnel) }.getOrDefault(-1L) }
@@ -1420,6 +1457,7 @@ class VpnController(
         private const val VPN_NETWORK_WAIT_MS = 4_000L
         private const val CONFIRM_GAP_MS = 800L
         private const val STABILITY_GAP_MS = 1_500L
+        private const val SEARCH_TIME_UP = "Время поиска истекло."
 
         private const val ESTABLISH_TRIES = 5
         private const val ESTABLISH_RETRY_MS = 400L

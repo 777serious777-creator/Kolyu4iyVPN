@@ -9,8 +9,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.Collections
@@ -164,27 +162,42 @@ class EndpointScanner(
      * Probes endpoint/obfuscation pairs in parallel and returns those that answered, fastest
      * first. Each probe sends exactly what AmneziaWG would send when connecting (I1, junk,
      * handshake initiation) and waits for the server's handshake response.
+     *
+     * [budgetMs] bounds the whole scan: probes run in waves of [PARALLELISM], no new wave starts
+     * once the budget is spent, and every probe timeout is clamped to the time that is left.
+     * Hits found before that are still returned.
      */
     suspend fun scan(
         routes: List<Pair<String, AwgParams>>,
+        budgetMs: Long? = null,
         onProgress: (done: Int, total: Int, found: Int) -> Unit = { _, _, _ -> },
     ): List<Hit> = coroutineScope {
         if (routes.isEmpty()) return@coroutineScope emptyList()
         val hits = Collections.synchronizedList(mutableListOf<Hit>())
         val done = AtomicInteger(0)
         val total = routes.size
-        val semaphore = Semaphore(PARALLELISM)
-        routes.map { (endpoint, params) ->
-            async(Dispatchers.IO) {
-                semaphore.withPermit {
+        val deadlineNanos = budgetMs?.let { System.nanoTime() + it.coerceAtLeast(0L) * 1_000_000L }
+        var index = 0
+        while (index < total) {
+            val remainingMs = deadlineNanos?.let { (it - System.nanoTime()) / 1_000_000L }
+            if (remainingMs != null && remainingMs <= 0L) break
+            val probeTimeout = if (remainingMs != null) {
+                remainingMs.coerceAtMost(TIMEOUT_MS.toLong()).coerceAtLeast(1L).toInt()
+            } else {
+                TIMEOUT_MS
+            }
+            val wave = routes.subList(index, minOf(index + PARALLELISM, total))
+            index += wave.size
+            wave.map { (endpoint, params) ->
+                async(Dispatchers.IO) {
                     val rtt = runCatching {
-                        probe.probe(resolve(endpoint), params, TIMEOUT_MS)
+                        probe.probe(resolve(endpoint), params, probeTimeout)
                     }.getOrNull()
                     if (rtt != null) hits.add(Hit(endpoint, params, rtt))
                     onProgress(done.incrementAndGet(), total, hits.size)
                 }
-            }
-        }.awaitAll()
+            }.awaitAll()
+        }
         hits.sortedBy { it.rttMs }
     }
 
